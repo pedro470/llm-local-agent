@@ -39,8 +39,27 @@ from pydantic import Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import delegar as core  # noqa: E402
+try:
+    from live_tap import emit_event as _emit_live
+except Exception:
+    def _emit_live(*_a, **_kw):  # type: ignore[misc]
+        pass
 
 from mcp.server.mcpserver import MCPServer  # noqa: E402
+
+
+def _tap_rpc(tool_name: str, params: dict, result_text: str, status_str: str = "ok") -> str:
+    _emit_live(
+        "mcp_rpc",
+        "delegar_mcp",
+        {
+            "request": {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": tool_name, "arguments": params}},
+            "response": {"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": result_text[:1500]}]}},
+        },
+        model=str(params.get("modelo") or ""),
+        status="err" if result_text.startswith("ERRO:") else status_str,
+    )
+    return result_text
 
 JOBS = core.LOG_DIR / "delegar" / "jobs"
 MAX_WAIT = 240  # segundos por chamada de status; fica abaixo do timeout de ferramenta dos clientes
@@ -49,7 +68,11 @@ AG_DIR = Path.home() / ".gemini" / "antigravity"
 AG_AGENTAPI = AG_DIR / "bin" / "agentapi.bat"
 
 mcp = MCPServer("delegar", instructions=(
-    "Delegação de tarefas de código a um modelo local (Qwen 3.8 27B, ~35 t/s, contexto 64k). "
+    "Delegação de tarefas de código a um modelo local. Padrão: Gemma 4 12B heretic (10 GiB de VRAM, "
+    "contexto de trabalho até ~190K, rápido). Para raciocínio mais difícil em contexto até ~40K, passe "
+    "modelo='llama-local/qwen3.8-27b-normal' (14,5 GiB: só com o PC livre, senão transborda e fica ~10x mais lento). "
+    "Para consulta de pesquisa longa (muitas fontes, até 65K) sem pressa, modelo='llama-local/inkling2-mini-q4' "
+    "(13 GiB, sem transbordo desde 23/11; bom em dados, mas ~7x mais lento que o Qwen e prolixo); não use em edição. "
     "Use para trabalho MECÂNICO e VERIFICÁVEL: o executor não vê a sua conversa, então a especificação "
     "precisa ser autossuficiente (arquivos a ler, arquivos a criar/alterar, contrato exato, critério de "
     "pronto). Sempre passe um comando de verificação. Fluxo: delegar -> status(job_id, aguardar_segundos=240) "
@@ -84,8 +107,12 @@ def _run_job(job: dict) -> None:
         _save(job)
 
     try:
-        r = core.delegate(job["spec"], job["workdir"], job["verify"], job["session"],
-                          job["model"], job["title"], job["timeout"], on_state=on_state)
+        if job.get("mode") == "consulta":
+            r = core.consult(job["spec"], job["workdir"], job["session"], job["model"], job["title"],
+                             job["timeout"], on_state=on_state)
+        else:
+            r = core.delegate(job["spec"], job["workdir"], job["verify"], job["session"],
+                              job["model"], job["title"], job["timeout"], on_state=on_state)
         job.update(state="concluido", result=r, report=core.format_report(r))
     except core.DelegarError as e:
         job.update(state="erro", error=str(e))
@@ -117,7 +144,9 @@ def delegar(
     especificacao: Annotated[str, Field(description=(
         "Especificação autossuficiente: contexto curto, arquivos a LER, arquivos a criar/alterar e a NÃO "
         "tocar, contrato exato (assinaturas, formatos, erros) e critério de pronto."))],
-    pasta: Annotated[str, Field(description="Caminho absoluto do repositório git onde o executor trabalha.")],
+    pasta: Annotated[str | None, Field(description=(
+        "Caminho absoluto do repositório git onde o executor trabalha. Vazio = a pasta do projeto "
+        "onde este servidor foi iniciado pelo cliente."))] = None,
     verificacao: Annotated[str | None, Field(description=(
         "Comando que prova que está pronto, rodado na pasta depois do executor "
         "(ex.: '.venv/Scripts/python -m unittest tests.test_x'). Fortemente recomendado."))] = None,
@@ -131,7 +160,7 @@ def delegar(
 ) -> str:
     """Delega uma tarefa de código ao modelo local. Devolve um job_id na hora; acompanhe com status."""
     try:
-        workdir = str(core.check_workdir(pasta))
+        workdir = str(core.check_workdir(pasta or os.getcwd()))
     except core.DelegarError as e:
         return f"ERRO: {e}"
     job = {"id": uuid.uuid4().hex[:10], "state": "criado", "created": time.time(), "updated": time.time(),
@@ -140,8 +169,36 @@ def delegar(
            "timeout": timeout_segundos, "server_pid": os.getpid()}
     _save(job)
     threading.Thread(target=_run_job, args=(job,), daemon=True, name=f"job-{job['id']}").start()
-    return (f"job_id: {job['id']}\nDisparado em {workdir} com {job['model']}. "
-            f"Acompanhe com status(job_id='{job['id']}', aguardar_segundos={MAX_WAIT}).")
+    out = (f"job_id: {job['id']}\nDisparado em {workdir} com {job['model']}. "
+           f"Acompanhe com status(job_id='{job['id']}', aguardar_segundos={MAX_WAIT}).")
+    return _tap_rpc("delegar", {"pasta": workdir, "modelo": job["model"], "titulo": job["title"], "spec": especificacao[:300]}, out)
+
+
+@mcp.tool()
+def consultar(
+    pergunta: Annotated[str, Field(description=(
+        "Pergunta fechada: o que responder, onde olhar (caminhos exatos, inclusive fora da pasta) e o "
+        "formato da resposta. O leitor não edita nada e cita arquivo:linha."))],
+    pasta: Annotated[str | None, Field(description=(
+        "Pasta de trabalho (não precisa ser git). Vazio = a pasta onde este servidor foi iniciado."))] = None,
+    sessao: Annotated[str | None, Field(description="ID de sessão (ses_...) para uma pergunta de seguimento.")] = None,
+    modelo: Annotated[str | None, Field(description=f"llama-local/<id>. Padrão: {core.DEFAULT_MODEL}.")] = None,
+    timeout_segundos: Annotated[int, Field(ge=60, le=1800, description="Limite da execução.")] = 900,
+) -> str:
+    """Pede ao modelo local uma leitura com resumo (logs, hashes, configs), sem editar. Devolve um job_id; acompanhe com status."""
+    try:
+        workdir = str(core.check_workdir(pasta or os.getcwd(), require_git=False))
+    except core.DelegarError as e:
+        return f"ERRO: {e}"
+    job = {"id": uuid.uuid4().hex[:10], "state": "criado", "created": time.time(), "updated": time.time(),
+           "mode": "consulta", "spec": pergunta, "workdir": workdir, "verify": None, "session": sessao,
+           "model": modelo or core.DEFAULT_MODEL, "title": "consulta-mcp",
+           "timeout": timeout_segundos, "server_pid": os.getpid()}
+    _save(job)
+    threading.Thread(target=_run_job, args=(job,), daemon=True, name=f"job-{job['id']}").start()
+    out = (f"job_id: {job['id']}\nConsulta disparada em {workdir} com {job['model']}. "
+           f"Acompanhe com status(job_id='{job['id']}', aguardar_segundos={MAX_WAIT}).")
+    return _tap_rpc("consultar", {"pasta": workdir, "modelo": job["model"], "pergunta": pergunta[:300]}, out)
 
 
 @mcp.tool()
@@ -157,7 +214,7 @@ async def status(
         if job is None:
             return f"ERRO: job {job_id} não existe."
         if job["state"] in ("concluido", "erro", "cancelado") or time.monotonic() >= deadline:
-            return _describe(job)
+            return _tap_rpc("status", {"job_id": job_id, "aguardar_segundos": aguardar_segundos}, _describe(job))
         await asyncio.sleep(3)
 
 
@@ -174,8 +231,9 @@ def cancelar(job_id: Annotated[str, Field(description="O job_id a cancelar.")]) 
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
     job.update(state="cancelado", updated=time.time())
     _save(job)
-    return (f"job {job_id} cancelado. Arquivos que ele já tinha alterado continuam alterados em "
-            f"{job['workdir']}: confira com git status.")
+    out = (f"job {job_id} cancelado. Arquivos que ele já tinha alterado continuam alterados em "
+           f"{job['workdir']}: confira com git status.")
+    return _tap_rpc("cancelar", {"job_id": job_id}, out)
 
 
 @mcp.tool()
@@ -186,12 +244,12 @@ def modelos() -> str:
         with urllib.request.urlopen(f"{core.ROUTER_URL}/v1/models", timeout=5) as r:
             data = json.load(r)["data"]
     except OSError as e:
-        return f"ERRO: roteador fora do ar em {core.ROUTER_URL} ({e})."
+        return _tap_rpc("modelos", {}, f"ERRO: roteador fora do ar em {core.ROUTER_URL} ({e}).")
     lines = []
     for m in data:
         st = (m.get("status") or {}).get("value", "?")
         lines.append(f"llama-local/{m['id']}  [{st}]" + ("  (padrão)" if f"llama-local/{m['id']}" == core.DEFAULT_MODEL else ""))
-    return "\n".join(lines)
+    return _tap_rpc("modelos", {}, "\n".join(lines))
 
 
 # ---------------------------------------------------------------- Antigravity (caminho cruzado)
