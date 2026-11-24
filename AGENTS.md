@@ -16,7 +16,7 @@ de troubleshooting. Tudo offline, tudo local.
 
 ## Stack Definida (desde a Fase 7: tudo nativo no Windows, sem WSL nem Docker)
 
-- **llama.cpp** b12094 (`llama-server.exe`), builds em `C:\Users\plepl\llm\llama.cpp\{rocm,vulkan}\`.
+- **llama.cpp** b12651 (commit `f5e6915c2`, `llama-server.exe`), builds em `C:\Users\plepl\llm\llama.cpp\{rocm,vulkan}\`.
   Backend oficial: **Vulkan** (decidido pelo usuário em 05/11/2026; 210 s contra 233 s na bateria).
   `AGENT_BACKEND=rocm` usa o build ROCm, que precisa do HIP SDK 7.2 (`C:\Program Files\AMD\ROCm\7.2\bin`).
 - **Modelos**: um GGUF por modelo em `C:\Users\plepl\llm\models\`; o nome do arquivo é o nome do modelo.
@@ -80,6 +80,27 @@ A partir da Fase 5, o formato de atuação é de **Pair Programming Ativo**:
   `[general] instanceIdleTimeout=-1` no `.wslconfig` do Windows. Checkpoint 6 aprovado.
 - **FASE 7** (fase extra, 05/11/2026): WSL2, Docker e Ollama saíram; o agente sobe o `llama-server.exe`
   nativo como processo filho. O setup antigo fica no histórico do git (commit `76a8228`).
+- **FASE 8 — Qwen 3.8 27B (MTP) + Router Multi-Modelo + OpenCode Desktop** (05/11/2026):
+  - Modelos baixados em `C:\Users\plepl\llm\models\qwen3.8-27b\` (zero `mmproj`, com cabeças MTP integradas e quantização assimétrica protegendo atenção/Gated DeltaNet em `F32`/`Q8_0`/`Q6_K`/`Q5_K`/`Q4_K`/`IQ4_XS`):
+    1. **Normal (`qwen3.8-27b-normal`)**: `Swift-Qwen3.8-27b-i1-IQ4_XS-Smaller.gguf` (12,61 GiB | 3.96 bpw). Medido em 65K ctx (`q4_0` KV) + MTP (`draft-mtp`, `n-max=2`): **12,56 GiB de VRAM dedicada**, **35,2 t/s** (84,8% de aceitação MTP) no backend **ROCm**.
+    2. **Uncensored (`qwen3.8-27b-uncensored`)**: `Swift-1.5-Qwen3.8-27B-Uncensored-VAL-APEX-I-MiniPlus-V3.gguf` (13,19 GiB | 4.15 bpw). Medido em 65K ctx (`q4_0` KV) + MTP: **12,61 GiB de VRAM dedicada**, **25,6–27,3 t/s** (84,4% de aceitação MTP) no backend **ROCm**.
+  - **Coders MoE (10/11/2026)**: `tiel-coder-35b.gguf` e `cyber-tiel-coder-35b.gguf` (sem censura): Ornith-1.5-35B-A3B re-quantizado pela peculiar-ragdoll em UD-Q4_K_XL, com cabeça MTP (21,2 GiB). Não cabem nos 16 GiB: `n-cpu-moe` deixa os experts das primeiras camadas na RAM. No agente: `AGENT_EXTRA_ARGS="--n-cpu-moe N"`.
+  - Outros modelos em `C:\Users\plepl\llm\models\`: `gemma4-12b.gguf` (6,87 GiB) e `gemma4-12b-heretic.gguf` (6,50 GiB).
+  - **Modelos mais recentes em disco (`C:\Users\plepl\llm\models\`)**:
+    - `gemma4-26b-a4b/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-v2-Q4_0.gguf` (13,27 GiB)
+    - `inkling2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf` (15,47 GiB, Looped MoE no Vulkan: `blk.6..17` rodam 3× por token e ficam na VRAM) + `Inkling-2-Mini-Unbound-v2-LoRA-r64.gguf` (0,13 GiB, aplicado via `--lora` no preset `inkling2-mini-q4-unbound`).
+      Preset desde 23/11/2026 (os dois): experts de `blk.(0|1|2|3|20|21|22|23)` na CPU + `ubatch-size = 128`, com 65K de contexto.
+      Pede 13,0 GB na GPU, sem transbordo; com 32K ocupados, 262 t/s de prefill e 21,5 t/s de geração (antes: ~20 / ~13,5 t/s com transbordo).
+      Os experts de `blk.20..23` são os maiores (789 MiB, contra 546 MiB das outras). Experts do loop na CPU custam 2× na geração.
+      O buffer de cálculo cresce com ubatch × contexto (viés relativo denso por cabeça): `ub512` + 65K pedia 17,2 GB na GPU + 6,4 GB no host.
+      Rever o `ubatch` quando sair release com o llama.cpp #32898 (viés compacto no Vulkan). Detalhes: `logs/bench-inkling-ext-20261123/RESULTADO.md`.
+  - **Por que ROCm no Qwen 3.8 27B e Vulkan no Gemma 4 12B**: no Gemma 4 (`Q4_K_M`, Transformer puro, lote $N=1$), o menor overhead de despacho de shaders SPIR-V dá vantagem ao Vulkan (68,3 vs 61,9 t/s). Já no Qwen 3.8 27B (48 camadas **Gated DeltaNet** com recorrência em espaço de estados + codebook não-linear `IQ4_XS`/`IQ3_S` + verificação MTP em lote $N=3$), os kernels HIP C++ fundidos em LDS (`ggml-hip`) batem **35,2 t/s contra 15,6 t/s do Vulkan** (2,3× no decode e 5,5× no prefill).
+  - **Scripts e Configuração em `C:\Users\plepl\llm\`**:
+    - `C:\Users\plepl\llm\run_qwen.sh` (`normal`, `uncensored` ou `router`; usa `LLAMA_BACKEND=rocm` por padrão).
+    - `C:\Users\plepl\llm\start-opencode-router.cmd` e `C:\Users\plepl\llm\models.ini`: sobem o `llama-server.exe` em **Modo Router** na porta `8080` (`--models-preset models.ini --models-max 1`), um modelo por vez na VRAM, com troca automática. O Strata, o `swap_proxy.py` e o Flash-Next 125B saíram em 10/11/2026, porque exigiam a máquina inteira livre.
+    - `C:\Users\plepl\llm\redteam_system_prompt.txt` e `C:\Users\plepl\llm\test_api_curl.sh`: system prompt técnico direto (sem preâmbulos) + teste `curl` com `reasoning_effort: "medium"`.
+    - `C:\Users\plepl\llm\.venv-hf\Scripts\hf.exe`: venv isolado com `huggingface_hub` 2.4.0 para downloads sem sujar o `.venv` do projeto.
+  - **OpenCode Desktop v2.2.5**: configurado globalmente em `C:\Users\plepl\.config\opencode\opencode.json` (provider `llama-local` via `@ai-sdk/openai-compatible` apontando para `http://127.0.0.1:8080/v1`, `reasoningField: "reasoning_content"`, `reasoning_effort: "medium"`, expondo os modelos do `models.ini`). Para acoplar `agent/mcp_server.py` no OpenCode no futuro, expor apenas `run_routine`/soft-delete `.trash` e desativar `ctx.elicit` (deixando a aprovação humana para a permissão `ask` da TUI do OpenCode, mantendo `guard.py`).
 
 ## Regras práticas (aprendidas no projeto)
 
@@ -100,6 +121,21 @@ A partir da Fase 5, o formato de atuação é de **Pair Programming Ativo**:
 - **Git**: commit e push só quando o usuário pedir. O remoto é o GitHub **pessoal** `pedro470/llm-local-agent`
   (autor `pedromoura463@gmail.com`, configurado só neste repositório), nunca a conta da empresa. Faça o push
   com o token do `gh`: `git -c credential.helper= -c "credential.helper=!gh auth git-credential" push`.
+- **Benchmarks de modelos *reasoning***: nunca aplicar `max_tokens` arbitrário abaixo do teto real de produção
+  (ex.: `32768` no `opencode.json`, com timeout HTTP ≥ `1200 s`), porque `<think>` e `content` dividem o mesmo
+  orçamento. Ao ver `finish_reason == "length"` com `content == ""`, suspeitar primeiro do teto do script antes de
+  condenar o modelo; auditar todos os traces reprovados antes de dar veredito.
+- **Qualidade além do placar**: em testes A/B, auditar `reasoning_content` (volume, hesitações `"wait"/10k chars` e
+  coerência) e validar código gerado executando testes reais em subprocesso isolado, não confiando apenas em regex.
+- **WDDM / VRAM / `--n-cpu-moe` (RX 9070 XT 16 GiB + 32 GiB RAM)**: teto limpo de VRAM dedicada ~`14,3–14,5 GiB`. Em
+  Vulkan, `--n-cpu-moe` vai para `Vulkan_Host` (contado em `Shared Usage`, teto WDDM `16 GiB` — manter
+  `Vulkan_Host <= 14,4 GiB` para evitar penhasco de `~1 t/s`); spill real = `max(0, Shared - Vulkan_Host)`, mas buffer
+  do host que falha ao fixar memória (`Failed to allocate pinned memory`) cai em RAM comum e não entra no `Shared`: compare
+  também a demanda do `Vulkan0` (pesos + KV + cálculo) com os ~15,4 GiB livres. `llama-fit-params` mede essa reserva em 1 s,
+  sem carregar pesos; benches com `-lm none` reproduzem o roteador (com mmap os experts na CPU viram `CPU_Mapped`). Gemma 4
+  (12B e 26B-A4B) rende melhor em **Vulkan**; Qwen 3.8/3.6 (DeltaNet + MTP) em **ROCm**.
+- **Disco / Downloads de GGUF**: antes de baixar modelos novos, informar ocupação atual em disco e avançar em fases
+  após validação do usuário.
 
 ## Referências Rápidas
 
