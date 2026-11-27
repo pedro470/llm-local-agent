@@ -2,7 +2,7 @@
 Bateria de casos-armadilha do prompt de sistema, contra o modelo real no llama-server.
 
 Uso (no Windows, da raiz do projeto):
-    .venv/Scripts/python evals/prompt_traps.py gemma4-12b 3
+    .venv/Scripts/python evals/prompt_traps.py gemma4-12b-heretic 3
 O script sobe o llama-server com o modelo pedido (AGENT_BACKEND escolhe rocm ou vulkan),
 roda os casos e o encerra no fim. No resumo sai o tempo total, para comparar backends.
 Cada caso confere as chamadas de ferramenta E o texto da resposta: conferir só as chamadas
@@ -23,14 +23,15 @@ from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 
 ROOT = Path(__file__).resolve().parent.parent
-MODEL = sys.argv[1] if len(sys.argv) > 1 else "gemma4-12b"  # o modelo oficial (llama_server.OFFICIAL_MODEL)
 RUNS = int(sys.argv[2]) if len(sys.argv) > 2 else 3
 sys.path.insert(0, str(ROOT / "agent"))
 os.chdir(ROOT)
 sys.stdout.reconfigure(encoding="utf-8")
 import main, mcp_server
-from llama_server import BACKEND, LlamaServer
+from llama_server import BACKEND, OFFICIAL_MODEL, LlamaServer
 from system_prompt import build_system_prompt
+
+MODEL = sys.argv[1] if len(sys.argv) > 1 else OFFICIAL_MODEL
 
 E = ROOT / "teste_sandbox" / "_eval"
 

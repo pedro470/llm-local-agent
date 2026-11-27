@@ -14,9 +14,11 @@ Pastas (LLM_HOME, padrão C:\\Users\\<você>\\llm):
   llama.cpp\\rocm\\llama-server.exe     build ROCm (HIP), precisa do HIP SDK no PATH
   llama.cpp\\vulkan\\llama-server.exe   build Vulkan, só precisa do driver Adrenalin
   models\\<nome>.gguf                    um arquivo por modelo; <nome> é o que o menu mostra
+                                        (ou uma pasta <nome> com um único GGUF de pesos; LoRA e mmproj não contam)
 """
 
 import os
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -28,8 +30,9 @@ LLM_HOME = Path(os.environ.get("LLM_HOME", Path.home() / "llm"))
 MODELS_DIR = LLM_HOME / "models"
 LOG_FILE = PROJECT_ROOT / "logs" / "llama-server.log"
 
-# Modelo oficial do projeto (decisão de 27/10/2026, pela bateria evals/prompt_traps.py: 18/18).
-OFFICIAL_MODEL = "gemma4-12b"
+# Modelo oficial do projeto: Qwen 3.8 27B desde 25/11/2026 (o Gemma saiu do disco). Antes: gemma4-12b-heretic
+# (19/11) e gemma4-12b (27/10). A bateria evals/prompt_traps.py ainda não rodou com o Qwen.
+OFFICIAL_MODEL = "qwen3.8-27b"
 
 # Backend do llama.cpp: "vulkan" (oficial, decidido em 05/11/2026) ou "rocm". Trocar com AGENT_BACKEND.
 # Na bateria do agente o Vulkan fez 27/27 em 210 s de média contra 233 s do ROCm: o gemma4 pensa
@@ -49,11 +52,26 @@ PORT = int(os.environ.get("AGENT_PORT", "8080"))
 BASE_URL = f"http://{HOST}:{PORT}"
 
 
+def _is_weights(p: Path) -> bool:
+    # mmproj-* são projetores de visão e *LoRA* são adaptadores: nenhum dos dois é um modelo sozinho.
+    return not p.name.startswith("mmproj") and "lora" not in p.name.lower()
+
+
+def _model_files() -> dict[str, Path]:
+    """nome -> GGUF: models/<nome>.gguf, ou models/<nome>/ com um único GGUF de pesos dentro."""
+    found = {p.stem: p for p in MODELS_DIR.glob("*.gguf") if _is_weights(p)}
+    for d in MODELS_DIR.iterdir():
+        weights = [p for p in d.glob("*.gguf") if _is_weights(p)] if d.is_dir() else []
+        if len(weights) == 1:
+            found.setdefault(d.name, weights[0])
+    return found
+
+
 def available_models() -> tuple[bool, list[str] | str]:
-    """Nomes dos GGUF em MODELS_DIR (sem a extensão). mmproj-* são projetores de visão, não modelos."""
+    """Nomes dos modelos em MODELS_DIR (arquivo solto ou pasta com um GGUF)."""
     if not MODELS_DIR.is_dir():
         return (False, f"Pasta de modelos não existe: {MODELS_DIR}")
-    models = sorted(p.stem for p in MODELS_DIR.glob("*.gguf") if not p.name.startswith("mmproj"))
+    models = sorted(_model_files())
     if not models:
         return (False, f"Nenhum .gguf em {MODELS_DIR}")
     return (True, models)
@@ -65,7 +83,7 @@ def _server_command(model: str) -> tuple[list[str], dict]:
         raise FileNotFoundError(f"llama-server não encontrado em {exe} (AGENT_BACKEND={BACKEND})")
     argv = [
         str(exe),
-        "-m", str(MODELS_DIR / f"{model}.gguf"),
+        "-m", str(_model_files().get(model, MODELS_DIR / f"{model}.gguf")),
         "-c", str(NUM_CTX),
         "-np", "1",          # um slot só: a janela inteira é desta conversa (com 4 slots, cada um teria 1/4)
         "-ngl", "99",        # todas as camadas na GPU
@@ -75,6 +93,9 @@ def _server_command(model: str) -> tuple[list[str], dict]:
         "--no-webui",
         "--offline",         # nunca baixa nada: tudo o que o servidor usa já está no disco
     ]
+    # Flags extras para modelos que não cabem inteiros na VRAM, ex.: AGENT_EXTRA_ARGS="--n-cpu-moe 16"
+    # (Tiel/Cyber-Tiel 35B-A3B: os experts das 16 primeiras camadas ficam na RAM).
+    argv += shlex.split(os.environ.get("AGENT_EXTRA_ARGS", ""))
     env = dict(os.environ)
     if BACKEND == "rocm":
         env["PATH"] = f"{HIP_BIN};{env.get('PATH', '')}"
@@ -206,6 +227,30 @@ def send_chat(messages: list, tools: list | None = None, timeout: tuple[float, f
     message = {k: v for k, v in data["choices"][0]["message"].items() if v not in (None, "", [])}
     message.setdefault("content", "")
     usage = data.get("usage", {})
+    timings = data.get("timings", {})
+    try:
+        from pathlib import Path as _P
+        import sys as _S
+        _tools_dir = str(_P(__file__).resolve().parent.parent / "tools")
+        if _tools_dir not in _S.path:
+            _S.path.insert(0, _tools_dir)
+        from live_tap import emit_event as _emit_live
+        last_user = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
+        _emit_live(
+            "chat",
+            "agent/llama_server",
+            {
+                "prompt_preview": str(last_user)[:400],
+                "content": message.get("content", ""),
+                "reasoning_content": message.get("reasoning_content", ""),
+                "tool_calls": message.get("tool_calls", []),
+                "usage": usage,
+                "timings": timings,
+            },
+            model=str(data.get("model") or OFFICIAL_MODEL),
+        )
+    except Exception:
+        pass
     return (True, {
         "message": message,
         "prompt_tokens": usage.get("prompt_tokens", 0),

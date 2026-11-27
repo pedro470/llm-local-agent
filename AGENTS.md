@@ -16,13 +16,22 @@ de troubleshooting. Tudo offline, tudo local.
 
 ## Stack Definida (desde a Fase 7: tudo nativo no Windows, sem WSL nem Docker)
 
-- **llama.cpp** b12651 (commit `f5e6915c2`, `llama-server.exe`), builds em `C:\Users\plepl\llm\llama.cpp\{rocm,vulkan}\`.
+- **llama.cpp**: builds em `C:\Users\plepl\llm\llama.cpp\{rocm,vulkan}\`. Desde 24/11/2026 a pasta `vulkan` é um **build
+  local** (commit `5d76f94` = b12675 + PR #32898 + grafo do Inkling revertido de `9cd1953`, branch `inkling-compact` em
+  `C:\Users\plepl\llm\src\llama.cpp`, compilado por `C:\Users\plepl\llm\src\build-vulkan.cmd`). O release oficial anterior
+  (b12651, `f5e6915c2`) está em `vulkan-b12651`. Outros modelos: KL = 0 contra o b12675 e mesma velocidade do b12651.
+  Ao atualizar o llama.cpp, refaça o branch até o #32898 e o grafo saírem em release.
   Backend oficial: **Vulkan** (decidido pelo usuário em 05/11/2026; 210 s contra 233 s na bateria).
   `AGENT_BACKEND=rocm` usa o build ROCm, que precisa do HIP SDK 7.2 (`C:\Program Files\AMD\ROCm\7.2\bin`).
-- **Modelos**: um GGUF por modelo em `C:\Users\plepl\llm\models\`; o nome do arquivo é o nome do modelo.
-- **Modelo oficial**: `gemma4-12b` (Q4_K_M, 8,3 GiB na VRAM com 32k), decidido pelo usuário em 27/10/2026.
-  Na bateria de armadilhas fez 18/18, contra 12/18 do `llama3.1:8b` (o modelo original). No código:
-  `OFFICIAL_MODEL` em `agent/llama_server.py`. Trocar de modelo é decisão do usuário.
+- **Modelos**: em `C:\Users\plepl\llm\models\`, um GGUF solto (o nome do arquivo é o do modelo) ou uma pasta
+  com um GGUF de pesos (o nome da pasta é o do modelo; LoRA e mmproj não contam).
+- **Só três modelos no disco desde 25/11/2026** (decisão do usuário, "o resto não se pagou"): Qwen 3.8 27B normal,
+  Inkling 2 Mini unbound (base Q4_K_M + LoRA) e Cyber-Tiel 35B. Gemma 4 (12B heretic e 26B-A4B) e Bonsai 2.5 foram
+  apagados (~27 GiB); o `models.ini` e o `opencode.json` só expõem esses três presets. Não sugerir baixar outros.
+- **Modelo oficial**: `qwen3.8-27b` desde 25/11/2026 (escolha do usuário; também padrão do OpenCode e da delegação).
+  A bateria `evals/prompt_traps.py` passou com ele em 25/11/2026: 27/27 no Vulkan (`logs/prompt_traps-qwen-20261125.log`;
+  antes: `gemma4-12b`, 18/18, e `gemma4-12b-heretic`).
+  No código: `OFFICIAL_MODEL` em `agent/llama_server.py`. Trocar de modelo é decisão do usuário.
 - **Agente**: Python 3.12 + SDK `mcp` 2.3.0. `agent/main.py` sobe o `llama-server` (filho, num Job Object)
   e o `agent/mcp_server.py` (stdio); a confirmação humana é por elicitation do MCP; a cerca fica em `agent/guard.py`.
 - **Ambiente Python**: `.venv` na raiz do projeto, recriado do `requirements.txt` (`py -3.12 -m venv .venv`).
@@ -56,6 +65,9 @@ A partir da Fase 5, o formato de atuação é de **Pair Programming Ativo**:
 - `agent/system_prompt.py` — Prompt de sistema (com as regras para editá-lo)
 - `agent/llama_server.py` — Sobe/encerra o `llama-server`, `/health`, VRAM e `/v1/chat/completions`
 - `agent/test_connection.py`, `agent/test_mcp_client.py` — Checagens manuais
+- `tools/casa_mcp.py` — MCP genérico "casa", ligado no `opencode.json` global: resumir_log, releases, ler_pagina,
+  ler_config, editar_json/editar_ini/desfazer_config (só em `CASA_WRITE_ROOTS`, com backup e diff), roteador_status,
+  medir_vram (projeção calibrada) e vram_agora (Dedicated + Shared real). Testes: `tools/test_casa_mcp.py`
 - `evals/prompt_traps.py` — Bateria de casos-armadilha do prompt contra o modelo real
 - `teste_sandbox/` — Única raiz de escrita padrão (fora do git)
 - `routines/` — Rotinas YAML: `organizar-por-tipo`, `diagnostico-agente`
@@ -85,18 +97,26 @@ A partir da Fase 5, o formato de atuação é de **Pair Programming Ativo**:
     1. **Normal (`qwen3.8-27b-normal`)**: `Swift-Qwen3.8-27b-i1-IQ4_XS-Smaller.gguf` (12,61 GiB | 3.96 bpw). Medido em 65K ctx (`q4_0` KV) + MTP (`draft-mtp`, `n-max=2`): **12,56 GiB de VRAM dedicada**, **35,2 t/s** (84,8% de aceitação MTP) no backend **ROCm**.
     2. **Uncensored (`qwen3.8-27b-uncensored`)**: `Swift-1.5-Qwen3.8-27B-Uncensored-VAL-APEX-I-MiniPlus-V3.gguf` (13,19 GiB | 4.15 bpw). Medido em 65K ctx (`q4_0` KV) + MTP: **12,61 GiB de VRAM dedicada**, **25,6–27,3 t/s** (84,4% de aceitação MTP) no backend **ROCm**.
   - **Coders MoE (10/11/2026)**: `tiel-coder-35b.gguf` e `cyber-tiel-coder-35b.gguf` (sem censura): Ornith-1.5-35B-A3B re-quantizado pela peculiar-ragdoll em UD-Q4_K_XL, com cabeça MTP (21,2 GiB). Não cabem nos 16 GiB: `n-cpu-moe` deixa os experts das primeiras camadas na RAM. No agente: `AGENT_EXTRA_ARGS="--n-cpu-moe N"`.
-  - Outros modelos em `C:\Users\plepl\llm\models\`: `gemma4-12b.gguf` (6,87 GiB) e `gemma4-12b-heretic.gguf` (6,50 GiB).
-  - **Modelos mais recentes em disco (`C:\Users\plepl\llm\models\`)**:
-    - `gemma4-26b-a4b/gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-v2-Q4_0.gguf` (13,27 GiB)
+  - Em 25/11/2026 saíram do disco: Gemma 4 12B heretic, Gemma 4 26B-A4B e Bonsai 2.5 (o Qwen uncensored e o Tiel
+    sem "cyber" já tinham saído). Fica só o Qwen normal (acima), o Cyber-Tiel e o Inkling (abaixo).
+  - **Inkling 2 Mini (`C:\Users\plepl\llm\models\`)**:
     - `inkling2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf` (15,47 GiB, Looped MoE no Vulkan: `blk.6..17` rodam 3× por token e ficam na VRAM) + `Inkling-2-Mini-Unbound-v2-LoRA-r64.gguf` (0,13 GiB, aplicado via `--lora` no preset `inkling2-mini-q4-unbound`).
-      Preset desde 23/11/2026 (os dois): experts de `blk.(0|1|2|3|20|21|22|23)` na CPU + `ubatch-size = 128`, com 65K de contexto.
-      Pede 13,0 GB na GPU, sem transbordo; com 32K ocupados, 262 t/s de prefill e 21,5 t/s de geração (antes: ~20 / ~13,5 t/s com transbordo).
+      Preset desde 24/11/2026 (os dois): experts de `blk.(0|1|2|3|20|21|22|23)` na CPU + `ubatch-size = 512`, com 65K de contexto
+      (o `-unbound` passou a **128K em 25/11/2026**: prompt de 120K com agulhas 3/3, pico de 13,82 GiB dedicados, pp ~400 t/s,
+      tg ~25 t/s, ~1 GB compartilhado a mais só no prefill, sem penhasco; `logs/teste-inkling-128k-20261125/`),
+      **só no build local com viés compacto** (ver llama.cpp acima). No servidor, com prompt de 40K: pp ~818 t/s e tg 31 t/s
+      (ub128 no b12675: ~274 / ~26), pico de 13,7 GB, sem transbordo. O preset `-unbound` (LoRA) pelo roteador fez pp 783 / tg 27,6.
+      Detalhes: `logs/bench-inkling-compact-20261124/RESULTADO.md`. Até 23/11 era `ubatch-size = 128` (13,0 GB; 262 / 21,5 t/s em 32K).
       Os experts de `blk.20..23` são os maiores (789 MiB, contra 546 MiB das outras). Experts do loop na CPU custam 2× na geração.
-      O buffer de cálculo cresce com ubatch × contexto (viés relativo denso por cabeça): `ub512` + 65K pedia 17,2 GB na GPU + 6,4 GB no host.
-      Rever o `ubatch` quando sair release com o llama.cpp #32898 (viés compacto no Vulkan). Detalhes: `logs/bench-inkling-ext-20261123/RESULTADO.md`.
-  - **Por que ROCm no Qwen 3.8 27B e Vulkan no Gemma 4 12B**: no Gemma 4 (`Q4_K_M`, Transformer puro, lote $N=1$), o menor overhead de despacho de shaders SPIR-V dá vantagem ao Vulkan (68,3 vs 61,9 t/s). Já no Qwen 3.8 27B (48 camadas **Gated DeltaNet** com recorrência em espaço de estados + codebook não-linear `IQ4_XS`/`IQ3_S` + verificação MTP em lote $N=3$), os kernels HIP C++ fundidos em LDS (`ggml-hip`) batem **35,2 t/s contra 15,6 t/s do Vulkan** (2,3× no decode e 5,5× no prefill).
+      Sem o viés compacto, o buffer de cálculo cresce com ubatch × contexto (viés relativo denso por cabeça): `ub512` + 65K
+      pede 6,4 GB no host. Não volte o ub512 a um build oficial sem o #32898 e o grafo.
+  - **Backend: tudo em Vulkan desde 24/11/2026** (decisão do usuário). Os números de ROCm acima são de 05/11.
+    Em 05/11 (b11827) o Vulkan fazia 15,6 t/s no Qwen 3.8 27B contra 35,2 do ROCm, por falta de kernels de Gated DeltaNet.
+    No b12633 (22/11) o Vulkan fez 36,6 t/s com prompt curto, 40,1 t/s de geração e 716 t/s de prefill com 16K, com
+    agulha ok (ROCm + MTP: 43,5 t/s com prompt curto). Gemma 4 já era mais rápido no Vulkan (68,3 vs 61,9 t/s).
+    O build ROCm continua em disco só como alternativa manual (`AGENT_BACKEND=rocm`, `start-opencode-router-rocm.cmd`).
   - **Scripts e Configuração em `C:\Users\plepl\llm\`**:
-    - `C:\Users\plepl\llm\run_qwen.sh` (`normal`, `uncensored` ou `router`; usa `LLAMA_BACKEND=rocm` por padrão).
+    - `C:\Users\plepl\llm\run_qwen.sh` (`normal`, `uncensored` ou `router`; usa `LLAMA_BACKEND=vulkan` por padrão).
     - `C:\Users\plepl\llm\start-opencode-router.cmd` e `C:\Users\plepl\llm\models.ini`: sobem o `llama-server.exe` em **Modo Router** na porta `8080` (`--models-preset models.ini --models-max 1`), um modelo por vez na VRAM, com troca automática. O Strata, o `swap_proxy.py` e o Flash-Next 125B saíram em 10/11/2026, porque exigiam a máquina inteira livre.
     - `C:\Users\plepl\llm\redteam_system_prompt.txt` e `C:\Users\plepl\llm\test_api_curl.sh`: system prompt técnico direto (sem preâmbulos) + teste `curl` com `reasoning_effort: "medium"`.
     - `C:\Users\plepl\llm\.venv-hf\Scripts\hf.exe`: venv isolado com `huggingface_hub` 2.4.0 para downloads sem sujar o `.venv` do projeto.
@@ -133,7 +153,7 @@ A partir da Fase 5, o formato de atuação é de **Pair Programming Ativo**:
   do host que falha ao fixar memória (`Failed to allocate pinned memory`) cai em RAM comum e não entra no `Shared`: compare
   também a demanda do `Vulkan0` (pesos + KV + cálculo) com os ~15,4 GiB livres. `llama-fit-params` mede essa reserva em 1 s,
   sem carregar pesos; benches com `-lm none` reproduzem o roteador (com mmap os experts na CPU viram `CPU_Mapped`). Gemma 4
-  (12B e 26B-A4B) rende melhor em **Vulkan**; Qwen 3.8/3.6 (DeltaNet + MTP) em **ROCm**.
+  (12B e 26B-A4B), Qwen 3.8/3.6 (DeltaNet + MTP), Tiel e Inkling: todos em **Vulkan** desde 24/11/2026 (ver Fase 8).
 - **Disco / Downloads de GGUF**: antes de baixar modelos novos, informar ocupação atual em disco e avançar em fases
   após validação do usuário.
 

@@ -51,12 +51,12 @@ LOG_DIR = HOME_REPO / "logs"
 DEFAULT_CLI = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/ai.opencode.desktop/resources/opencode-cli.exe"
 OPENCODE_CLI = Path(os.environ.get("OPENCODE_CLI", DEFAULT_CLI))
 ROUTER_URL = os.environ.get("DELEGAR_ROUTER_URL", "http://127.0.0.1:8080")
-# Padrão: Gemma 26B QAT heretic (bancada de 23/11/2026: 3 de 3, o mais rápido em edição e consulta;
-# ~13 GiB de VRAM, 64K de contexto). O Gemma 12B (10 GiB, ~190K) fica para PC ocupado ou leitura longa;
-# o Qwen 27B (14,5 GiB, 64K) é escolha explícita.
-DEFAULT_MODEL = "llama-local/gemma4-26b-qat-heretic"
-LIGHT_MODEL = "llama-local/gemma4-12b-heretic"
-QWEN_MODEL = "llama-local/qwen3.8-27b-normal"
+# 25/11/2026: só três modelos ficaram no disco (Qwen 27B, Inkling unbound, Cyber-Tiel); o Gemma saiu.
+# Padrão: Qwen 27B (14,5 GiB, 64K), que ocupa a GPU inteira. LIGHT_MODEL ficou igual ao padrão
+# (não há mais um modelo leve); QWEN_MODEL fica como alias.
+DEFAULT_MODEL = "llama-local/qwen3.8-27b-normal"
+LIGHT_MODEL = DEFAULT_MODEL
+QWEN_MODEL = DEFAULT_MODEL
 ARGV_LIMIT = 20_000  # acima disso a especificação vai como anexo (--file), longe do limite de 32k do Windows
 # Raízes onde a delegação pode escrever (separadas por ;). Padrão: a pasta do usuário.
 ALLOWED_ROOTS = [Path(p).resolve() for p in

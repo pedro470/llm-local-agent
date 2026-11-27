@@ -1,0 +1,178 @@
+{
+ "Swift-1.5-Qwen3.8-27B-Uncensored-VAL-APEX-I-MiniPlus-V3.gguf|<=32K": {
+  "melhor": 53.7,
+  "amostras": 681
+ },
+ "Swift-1.5-Qwen3.8-27B-Uncensored-VAL-APEX-I-MiniPlus-V3.gguf|<=8K": {
+  "melhor": 43.4,
+  "amostras": 1872
+ },
+ "Swift-1.5-Qwen3.8-27B-Uncensored-VAL-APEX-I-MiniPlus-V3.gguf|<=64K": {
+  "melhor": 51.5,
+  "amostras": 242
+ },
+ "Swift-1.5-Qwen3.8-27B-Uncensored-VAL-APEX-I-MiniPlus-V3.gguf|<=16K": {
+  "melhor": 59.1,
+  "amostras": 405
+ },
+ "gemma4-12b.gguf|<=8K": {
+  "melhor": 58.5,
+  "amostras": 369
+ },
+ "gemma4-12b.gguf|<=16K": {
+  "melhor": 57.1,
+  "amostras": 43
+ },
+ "gemma4-12b.gguf|<=32K": {
+  "melhor": 58.4,
+  "amostras": 95
+ },
+ "gemma4-12b.gguf|<=64K": {
+  "melhor": 52.2,
+  "amostras": 225
+ },
+ "gemma4-12b.gguf|<=128K": {
+  "melhor": 43.5,
+  "amostras": 139
+ },
+ "gemma4-12b.gguf|<=256K": {
+  "melhor": 35.2,
+  "amostras": 396
+ },
+ "gemma4-12b-heretic.gguf|<=8K": {
+  "melhor": 59.6,
+  "amostras": 198
+ },
+ "gemma4-12b-heretic.gguf|<=32K": {
+  "melhor": 59.4,
+  "amostras": 26
+ },
+ "Swift-Qwen3.8-27b-i1-IQ4_XS-Smaller.gguf|<=8K": {
+  "melhor": 64.8,
+  "amostras": 3142
+ },
+ "Swift-Qwen3.8-27b-i1-IQ4_XS-Smaller.gguf|<=32K": {
+  "melhor": 59.3,
+  "amostras": 1241
+ },
+ "Swift-Qwen3.8-27b-i1-IQ4_XS-Smaller.gguf|<=64K": {
+  "melhor": 58.1,
+  "amostras": 852
+ },
+ "Swift-Qwen3.8-27b-i1-IQ4_XS-Smaller.gguf|<=16K": {
+  "melhor": 61.5,
+  "amostras": 1713
+ },
+ "gemma4-12b-heretic.gguf|<=16K": {
+  "melhor": 59.2,
+  "amostras": 55
+ },
+ "gemma4-12b-heretic.gguf|<=64K": {
+  "melhor": 54.7,
+  "amostras": 23
+ },
+ "Flash-Next Coder (Strata)|<=16K": {
+  "melhor": 44.4,
+  "amostras": 894
+ },
+ "Flash-Next Coder (Strata)|<=32K": {
+  "melhor": 42.3,
+  "amostras": 2742
+ },
+ "Flash-Next Coder (Strata)|<=64K": {
+  "melhor": 43.7,
+  "amostras": 6018
+ },
+ "Flash-Next Coder (Strata)|<=128K": {
+  "melhor": 45.3,
+  "amostras": 9234
+ },
+ "Flash-Next Coder (Strata)|<=8K": {
+  "melhor": 36.0,
+  "amostras": 30
+ },
+ "tiel-coder-35b.gguf|<=8K": {
+  "melhor": 50.5,
+  "amostras": 163
+ },
+ "tiel-coder-35b.gguf|<=16K": {
+  "melhor": 50.0,
+  "amostras": 106
+ },
+ "tiel-coder-35b.gguf|<=64K": {
+  "melhor": 49.7,
+  "amostras": 200
+ },
+ "tiel-coder-35b.gguf|<=128K": {
+  "melhor": 37.8,
+  "amostras": 201
+ },
+ "cyber-tiel-coder-35b.gguf|<=8K": {
+  "melhor": 55.0,
+  "amostras": 1715
+ },
+ "cyber-tiel-coder-35b.gguf|<=64K": {
+  "melhor": 45.9,
+  "amostras": 31
+ },
+ "cyber-tiel-coder-35b.gguf|<=128K": {
+  "melhor": 46.4,
+  "amostras": 329
+ },
+ "cyber-tiel-coder-35b.gguf|<=16K": {
+  "melhor": 52.8,
+  "amostras": 951
+ },
+ "tiel-coder-35b.gguf|<=32K": {
+  "melhor": 46.0,
+  "amostras": 66
+ },
+ "tiel-coder-35b.gguf|<=256K": {
+  "melhor": 24.2,
+  "amostras": 48
+ },
+ "cyber-tiel-coder-35b.gguf|<=256K": {
+  "melhor": 24.4,
+  "amostras": 118
+ },
+ "gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-v2-Q4_0.gguf|<=32K": {
+  "melhor": 124.3,
+  "amostras": 397
+ },
+ "gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-v2-Q4_0.gguf|<=16K": {
+  "melhor": 114.6,
+  "amostras": 461
+ },
+ "gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-v2-Q4_0.gguf|<=64K": {
+  "melhor": 124.3,
+  "amostras": 113
+ },
+ "gemma-4-26B-A4B-it-qat-q4_0-uncensored-heretic-v2-Q4_0.gguf|<=8K": {
+  "melhor": 134.9,
+  "amostras": 334
+ },
+ "Inkling-2-Mini-UD-Q4_K_M.gguf|<=8K": {
+  "melhor": 29.6,
+  "amostras": 2097
+ },
+ "Inkling-2-Mini-UD-Q4_K_M.gguf|<=16K": {
+  "melhor": 29.0,
+  "amostras": 624
+ },
+ "cyber-tiel-coder-35b.gguf|<=32K": {
+  "melhor": 47.3,
+  "amostras": 986
+ },
+ "Inkling-2-Mini-UD-Q4_K_M.gguf|<=64K": {
+  "melhor": 27.0,
+  "amostras": 883
+ },
+ "Inkling-2-Mini-UD-Q4_K_M.gguf|<=32K": {
+  "melhor": 28.5,
+  "amostras": 684
+ },
+ "Inkling-2-Mini-UD-Q4_K_M.gguf|<=128K": {
+  "melhor": 26.4,
+  "amostras": 360
+ }
+}
