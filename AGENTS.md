@@ -100,6 +100,12 @@ A partir da Fase 5, o formato de atuação é de **Pair Programming Ativo**:
     1. **Normal (`qwen3.8-27b-normal`)**: `Swift-Qwen3.8-27b-i1-IQ4_XS-Smaller.gguf` (12,61 GiB | 3.96 bpw). Medido em 65K ctx (`q4_0` KV) + MTP (`draft-mtp`, `n-max=2`): **12,56 GiB de VRAM dedicada**, **35,2 t/s** (84,8% de aceitação MTP) no backend **ROCm**.
     2. **Uncensored (`qwen3.8-27b-uncensored`)**: `Swift-1.5-Qwen3.8-27B-Uncensored-VAL-APEX-I-MiniPlus-V3.gguf` (13,19 GiB | 4.15 bpw). Medido em 65K ctx (`q4_0` KV) + MTP: **12,61 GiB de VRAM dedicada**, **25,6–27,3 t/s** (84,4% de aceitação MTP) no backend **ROCm**.
   - **Coders MoE (10/11/2026)**: `tiel-coder-35b.gguf` e `cyber-tiel-coder-35b.gguf` (sem censura): Ornith-1.5-35B-A3B re-quantizado pela peculiar-ragdoll em UD-Q4_K_XL, com cabeça MTP (21,2 GiB). Não cabem nos 16 GiB: `n-cpu-moe` deixa os experts das primeiras camadas na RAM. No agente: `AGENT_EXTRA_ARGS="--n-cpu-moe N"`.
+    **Subagentes do OpenCode (28/11/2026)**: com `parallel = 1`, subagente e conversa principal revezam o slot. Com
+    `cache-ram = 0`, a principal refazia o prefill inteiro a cada volta (80–125K tokens, 100–170 s). O preset do
+    Cyber-Tiel tem `cache-ram = 6144`: o estado do slot vai para a RAM e volta por LCP. O estado ocupa ~20–25 KB por
+    token (2–2,8 GiB com 100–120K), e com 3072 a principal era despejada. Com o Tiel carregado sobram ~6 GB de RAM
+    livre: não passe de 6144. Diagnóstico: `selected slot by LRU` seguido de prefill grande e `removing oldest entry`
+    no `router.log`. O `sleep-idle` (900 s) descarrega o modelo e leva o cache junto.
   - Em 25/11/2026 saíram do disco: Gemma 4 12B heretic, Gemma 4 26B-A4B e Bonsai 2.5 (o Qwen uncensored e o Tiel
     sem "cyber" já tinham saído). Fica só o Qwen normal (acima), o Cyber-Tiel e o Inkling (abaixo).
   - **Inkling 2 Mini (`C:\Users\plepl\llm\models\`)**:
