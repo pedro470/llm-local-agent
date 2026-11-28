@@ -16,11 +16,14 @@ de troubleshooting. Tudo offline, tudo local.
 
 ## Stack Definida (desde a Fase 7: tudo nativo no Windows, sem WSL nem Docker)
 
-- **llama.cpp**: builds em `C:\Users\plepl\llm\llama.cpp\{rocm,vulkan}\`. Desde 24/11/2026 a pasta `vulkan` é um **build
-  local** (commit `5d76f94` = b12675 + PR #32898 + grafo do Inkling revertido de `9cd1953`, branch `inkling-compact` em
-  `C:\Users\plepl\llm\src\llama.cpp`, compilado por `C:\Users\plepl\llm\src\build-vulkan.cmd`). O release oficial anterior
-  (b12651, `f5e6915c2`) está em `vulkan-b12651`. Outros modelos: KL = 0 contra o b12675 e mesma velocidade do b12651.
-  Ao atualizar o llama.cpp, refaça o branch até o #32898 e o grafo saírem em release.
+- **llama.cpp**: builds em `C:\Users\plepl\llm\llama.cpp\{rocm,vulkan}\`. Desde 28/11/2026 a pasta `vulkan` é o **b12816 +
+  #33186** (commit `29a4fba2b`, branch `b12816-tau` em `C:\Users\plepl\llm\src\llama.cpp`, compilado por
+  `C:\Users\plepl\llm\src\build-vulkan.cmd`; cópia em `vulkan-b12816-tau`). O #32898 (viés compacto) e o grafo do Inkling
+  (#33053) já são upstream. O build local anterior (`5d76f94`) está em `vulkan-local-5d76f94`. Provas em
+  `logs/atualizacao-b12828-20261128/RESULTADO.md`.
+  **Não use release ≥ b12818 até o #29791 (Vulkan com escala de quantização) sair:** o #28898 faz o Vulkan recusar matmul
+  com escala, e os 48 experts nvfp4 do Inkling (10,9 GB) caem na CPU. Ao atualizar, rode `llama-fit-params` no Inkling e
+  confira zero `using CPU instead`.
   Backend oficial: **Vulkan** (decidido pelo usuário em 05/11/2026; 210 s contra 233 s na bateria).
   `AGENT_BACKEND=rocm` usa o build ROCm, que precisa do HIP SDK 7.2 (`C:\Program Files\AMD\ROCm\7.2\bin`).
 - **Modelos**: em `C:\Users\plepl\llm\models\`, um GGUF solto (o nome do arquivo é o do modelo) ou uma pasta
@@ -104,12 +107,13 @@ A partir da Fase 5, o formato de atuação é de **Pair Programming Ativo**:
       Preset desde 24/11/2026 (os dois): experts de `blk.(0|1|2|3|20|21|22|23)` na CPU + `ubatch-size = 512`, com 65K de contexto
       (o `-unbound` passou a **128K em 25/11/2026**: prompt de 120K com agulhas 3/3, pico de 13,82 GiB dedicados, pp ~400 t/s,
       tg ~25 t/s, ~1 GB compartilhado a mais só no prefill, sem penhasco; `logs/teste-inkling-128k-20261125/`),
-      **só no build local com viés compacto** (ver llama.cpp acima). No servidor, com prompt de 40K: pp ~818 t/s e tg 31 t/s
+      **só em build com viés compacto** (ver llama.cpp acima). No servidor, com prompt de 40K: pp ~818 t/s e tg 31 t/s
       (ub128 no b12675: ~274 / ~26), pico de 13,7 GB, sem transbordo. O preset `-unbound` (LoRA) pelo roteador fez pp 783 / tg 27,6.
+      Em 28/11, com 128K e o b12816 + #33186: pp 670 / tg 27,3 com 40K (pico de 13,9 GiB dedicados).
       Detalhes: `logs/bench-inkling-compact-20261124/RESULTADO.md`. Até 23/11 era `ubatch-size = 128` (13,0 GB; 262 / 21,5 t/s em 32K).
       Os experts de `blk.20..23` são os maiores (789 MiB, contra 546 MiB das outras). Experts do loop na CPU custam 2× na geração.
       Sem o viés compacto, o buffer de cálculo cresce com ubatch × contexto (viés relativo denso por cabeça): `ub512` + 65K
-      pede 6,4 GB no host. Não volte o ub512 a um build oficial sem o #32898 e o grafo.
+      pede 6,4 GB no host. Não volte o ub512 a um build sem o #32898 (b12809) e o grafo (#33053, b12757).
   - **Backend: tudo em Vulkan desde 24/11/2026** (decisão do usuário). Os números de ROCm acima são de 05/11.
     Em 05/11 (b11827) o Vulkan fazia 15,6 t/s no Qwen 3.8 27B contra 35,2 do ROCm, por falta de kernels de Gated DeltaNet.
     No b12633 (22/11) o Vulkan fez 36,6 t/s com prompt curto, 40,1 t/s de geração e 716 t/s de prefill com 16K, com
