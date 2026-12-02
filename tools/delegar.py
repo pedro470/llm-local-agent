@@ -20,7 +20,7 @@ logs/delegar.jsonl (deste repositório, qualquer que seja a pasta de trabalho).
 Travas (para todos os clientes): a especificação precisa declarar o escopo na seção `## Arquivos`
 (`- criar:` / `- alterar:`; a volta de correção herda o da sessão); arquivo mexido fora dele sai no
 relatório e dá código 4; cada sessão aceita até MAX_ROUNDS execuções (--forcar passa do limite).
-Códigos: 0 ok · 1 verificação falhou · 2 pré-condição ou trava · 3 timeout/OpenCode · 4 fora do escopo.
+Códigos: 0 ok · 1 verificação falhou · 2 pré-condição ou trava · 3 timeout/OpenCode · 4 fora do escopo/conflito · 5 testes originais falharam (--travar-testes).
 
 Modo consulta (--consulta): o arquivo traz uma pergunta; o agente `consulta` do OpenCode lê sem editar
 e responde com fontes. Aceita pasta sem git. Códigos: 0 OK · 1 INCONCLUSIVO · 2 pré-condição · 3 timeout.
@@ -30,18 +30,21 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import difflib
 import fnmatch
 import hashlib
 import json
 import msvcrt
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -160,11 +163,219 @@ def changed_files(before: dict[str, str], after: dict[str, str]) -> list[str]:
         sorted(p for p in before if p not in after)  # sujo antes e limpo depois = executor reverteu
 
 
+# ---------------------------------------------------------------- worktree, EOL e auditoria de testes (v4)
+
+def _create_worktree(root: Path, stamp: str) -> Path:
+    """Cria um git worktree destacado em HEAD dentro do diretório temporário do sistema."""
+    wt = Path(tempfile.gettempdir()) / f"delegar-wt-{stamp}-{os.getpid()}"
+    r = git(root, "worktree", "add", "--detach", str(wt), "HEAD")
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip()
+        raise DelegarError(f"falha ao criar git worktree em {wt}: {msg}")
+    return wt.resolve()
+
+
+def _sync_dirty_to_worktree(root: Path, wt: Path, dirty_before: dict[str, str]) -> None:
+    """Replica arquivos sujos/não-rastreados de `root` para `wt` antes de o executor rodar."""
+    for rel, h in dirty_before.items():
+        src = root / rel
+        dst = wt / rel
+        if h != "<ausente>" and src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        elif dst.exists():
+            dst.unlink()
+
+
+def _apply_delta_to_root(root: Path, wt: Path, files: list[str], before: dict[str, str]) -> list[str]:
+    """Aplica apenas os arquivos alterados pelo executor de `wt` para `root`.
+    Se algum arquivo em `files` foi modificado concorrentemente em `root` desde `before`,
+    não escreve nada em `root` e devolve a lista de conflitos."""
+    now = snapshot(root)
+    conflicts = [f for f in files if now.get(f) != before.get(f)]
+    if conflicts:
+        return conflicts
+    for rel in files:
+        src = wt / rel
+        dst = root / rel
+        if src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        elif dst.exists():
+            dst.unlink()
+    return []
+
+
+def _remove_worktree(root: Path, wt: Path) -> None:
+    """Remove o worktree descartável; se o Windows segurar algum handle brevemente, faz fallback."""
+    git(root, "worktree", "remove", "--force", str(wt))
+    if wt.exists():
+        shutil.rmtree(wt, ignore_errors=True)
+        git(root, "worktree", "prune")
+
+
+def _capture_lf_files(wt: Path) -> set[str]:
+    """Conjunto de caminhos relativos em `wt` que são texto LF puro antes do executor."""
+    tracked = git(wt, "ls-files").stdout.splitlines()
+    candidates = set(tracked) | set(snapshot(wt).keys())
+    lf_files: set[str] = set()
+    for rel in candidates:
+        p = wt / rel
+        if not p.is_file():
+            continue
+        try:
+            data = p.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in data:
+            continue
+        if b"\n" in data and b"\r\n" not in data:
+            lf_files.add(rel.replace("\\", "/"))
+    return lf_files
+
+
+def _normalize_crlf_regressions(wt: Path, files: list[str], lf_before: set[str]) -> list[str]:
+    """Se um arquivo que era LF puro passou a ter CRLF (ex.: script Python no Windows), normaliza para LF."""
+    normalized: list[str] = []
+    for rel in files:
+        norm_rel = rel.replace("\\", "/")
+        if norm_rel not in lf_before:
+            continue
+        p = wt / rel
+        if not p.is_file():
+            continue
+        data = p.read_bytes()
+        if b"\x00" in data or b"\r\n" not in data:
+            continue
+        p.write_bytes(data.replace(b"\r\n", b"\n"))
+        normalized.append(rel)
+    return normalized
+
+
+def _is_test_file(path: str) -> bool:
+    """Heurística de arquivo de teste (Python/JS/TS)."""
+    p = path.replace("\\", "/").lower()
+    parts = [seg for seg in p.split("/") if seg]
+    if not parts:
+        return False
+    if any(seg in ("test", "tests", "__tests__") for seg in parts[:-1]):
+        return True
+    name = parts[-1]
+    return name.startswith("test_") or name.endswith("_test.py") or ".test." in name or ".spec." in name
+
+
+def _pre_executor_bytes(root: Path, rel: str, before: dict[str, str]) -> bytes | None:
+    """Conteúdo exato de `rel` antes de o executor rodar (do working tree se já estava sujo, ou do HEAD)."""
+    if rel in before:
+        if before[rel] == "<ausente>":
+            return None
+        p = root / rel
+        return p.read_bytes() if p.is_file() else None
+    r = subprocess.run(["git", "show", f"HEAD:{rel.replace(chr(92), '/')}"], cwd=root,
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _audit_original_tests(root: Path, wt: Path, files: list[str], before: dict[str, str],
+                          verify: str | None) -> dict | None:
+    """Detecta alterações em arquivos de teste pré-existentes e, quando há `--verify`,
+    re-roda a verificação temporariamente com os testes pré-executor restaurados."""
+    originals: dict[str, bytes] = {}
+    for rel in files:
+        if not _is_test_file(rel):
+            continue
+        orig = _pre_executor_bytes(root, rel, before)
+        if orig is not None:
+            originals[rel] = orig
+    if not originals:
+        return None
+
+    modified_tests = []
+    saved_executor: dict[str, bytes | None] = {}
+    for rel, orig_bytes in originals.items():
+        p = wt / rel
+        cur_bytes = p.read_bytes() if p.is_file() else None
+        saved_executor[rel] = cur_bytes
+        orig_lines = orig_bytes.decode("utf-8", errors="replace").splitlines()
+        cur_lines = (cur_bytes or b"").decode("utf-8", errors="replace").splitlines()
+        added = removed = 0
+        for dl in difflib.unified_diff(orig_lines, cur_lines, lineterm=""):
+            if dl.startswith("+++") or dl.startswith("---"):
+                continue
+            if dl.startswith("+"):
+                added += 1
+            elif dl.startswith("-"):
+                removed += 1
+        modified_tests.append({"path": rel, "added": added, "removed": removed})
+
+    baseline_verify = None
+    if verify:
+        try:
+            for rel, orig_bytes in originals.items():
+                p = wt / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(orig_bytes)
+            baseline_verify = run_verify(verify, wt)
+        finally:
+            for rel, cur_bytes in saved_executor.items():
+                p = wt / rel
+                if cur_bytes is not None:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(cur_bytes)
+                elif p.exists():
+                    p.unlink()
+
+    return {"modified_tests": modified_tests, "baseline_verify": baseline_verify}
+
+
 # ---------------------------------------------------------------- execução
+
+# 29/11/2026: o Inkling alternou `git status` (passa) e `git diff | tail` (negado) por 25 passos. O doom_loop
+# do OpenCode só detecta a MESMA chamada repetida em sequência, então A,B,A,B passa. Este cão de guarda mata
+# o executor quando uma chamada se repete demais numa janela curta ou quando as negações se acumulam.
+LOOP_WINDOW = 12   # últimas N chamadas de ferramenta
+LOOP_REPEATS = 4   # a mesma chamada (ferramenta + entrada idênticas) N vezes dentro da janela
+LOOP_DENIALS = 5   # negações de permissão na execução inteira
+
+# 01/12/2026: trava de raciocínio. No A/B do Inkling (isolado/ab2-20261201) o executor ficou 10+ min num passo
+# só pensando, girando na mesma dúvida (especificação x teste existente) até o timeout HTTP do OpenCode, sem
+# emitir nenhuma ação; o laço acima não pega isso porque não há chamada de ferramenta. Durante o raciocínio o
+# `opencode run` não emite evento, então "tempo sem evento" = tempo preso num passo. Ao passar de STALL_S, o
+# passo é morto e a MESMA sessão é retomada com UNBLOCK_MSG (o raciocínio interrompido não fica no histórico),
+# que pede a dúvida em forma de pergunta (STATUS: BLOQUEADO) para o arquiteto responder com --session.
+# Custo conhecido: um plano legítimo mais longo que STALL_S também é cortado; aí o executor responde (b) e segue.
+STALL_S = int(os.environ.get("DELEGAR_TRAVA_S", "480"))
+UNBLOCK_MSG = (
+    "Você passou {s} segundos só raciocinando, sem nenhuma ação. Isso costuma ser uma dúvida circular. "
+    "Não retome esse raciocínio. Faça UMA destas e termine com o relatório de quatro linhas:\n"
+    "(a) se a dúvida é de interpretação (a especificação é ambígua ou contradiz um teste existente), devolva "
+    "STATUS: BLOQUEADO e, em NOTAS, a pergunta em uma frase e as opções que você considerou (no máximo 3, uma "
+    "por frase, dizendo qual escolheria). Não edite nada antes de devolver a pergunta;\n"
+    "(b) se não havia dúvida, continue a tarefa agora, com edições pequenas, e rode a verificação."
+)
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Mata o `opencode run` e os filhos (o `serve` do --standalone mantinha a requisição viva no llama-server)."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+    if proc.poll() is None:
+        proc.kill()
+
+
+def loop_reason(recent: deque[str], denied: int) -> str | None:
+    if denied >= LOOP_DENIALS:
+        return f"{denied} comandos negados pela cerca de permissões"
+    if recent:
+        sig, n = Counter(recent).most_common(1)[0]
+        if n >= LOOP_REPEATS:
+            return f"a mesma chamada {n}x nas últimas {len(recent)}: {sig[:120]}"
+    return None
+
 
 def run_executor(message: str, workdir: Path, model: str, title: str, session: str | None,
                  timeout: int, raw_log: Path, on_start: Callable[[int], None] | None = None,
-                 agent: str = "delegado") -> dict:
+                 agent: str = "delegado", stall_s: int = 0) -> dict:
     # --standalone: servidor privado na pasta de trabalho. Sem ele, o `run` usa o serviço de fundo do
     # OpenCode, que ignora o cwd e trabalha na pasta do serviço (o executor escreveu no repo errado).
     cmd = [str(OPENCODE_CLI), "run", "--standalone", "--agent", agent, "-m", model,
@@ -179,7 +390,11 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
         cmd.append(message)
 
     info = {"session": session, "texts": [], "events": Counter(), "tools": Counter(),
-            "tokens": Counter(), "steps": 0, "timeout": False, "exit": None}
+            "tokens": Counter(), "steps": 0, "timeout": False, "exit": None, "loop": None, "stall": None}
+    last_event = [time.monotonic()]  # atualizado a cada evento JSON do opencode (lido pelo vigia da trava)
+    recent: deque[str] = deque(maxlen=LOOP_WINDOW)  # assinaturas (ferramenta + entrada) das últimas chamadas
+    denied = 0
+    last_progress_snap = snapshot(workdir) if (workdir / ".git").exists() else None
     t0 = time.monotonic()
     with raw_log.open("w", encoding="utf-8") as raw:
         # stdin fechado: com stdin que não é TTY, o `opencode run` lê dele e espera EOF (travou assim).
@@ -197,6 +412,18 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
 
         watchdog = threading.Timer(timeout, _kill)
         watchdog.start()
+
+        def _stall_watch() -> None:  # vigia da trava: passo sem nenhum evento por mais de stall_s
+            while proc.poll() is None:
+                idle = time.monotonic() - last_event[0]
+                if idle > stall_s:
+                    info["stall"] = f"{int(idle)} s num passo sem nenhuma ação"
+                    _kill_tree(proc)
+                    return
+                time.sleep(2)
+
+        if stall_s > 0:
+            threading.Thread(target=_stall_watch, daemon=True).start()
         try:
             for line in proc.stdout:
                 raw.write(line)
@@ -205,6 +432,7 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
                     ev = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                last_event[0] = time.monotonic()
                 kind = ev.get("type", "?")
                 info["events"][kind] += 1
                 info["session"] = ev.get("sessionID", info["session"])
@@ -213,6 +441,31 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
                     info["texts"].append(part["text"])
                 if part.get("tool"):
                     info["tools"][part["tool"]] += 1
+                if kind == "tool_use" and part.get("tool"):
+                    st = part.get("state") or {}
+                    sig = part["tool"] + " " + json.dumps(st.get("input"), sort_keys=True, ensure_ascii=False)
+                    # Edição nova que deu certo = progresso: zera a janela, para que rodar o mesmo teste
+                    # depois de cada correção (testa, corrige, testa) não conte como laço.
+                    if part["tool"] in ("edit", "write") and st.get("status") == "completed" and sig not in recent:
+                        recent.clear()
+                        if last_progress_snap is not None:
+                            last_progress_snap = snapshot(workdir)
+                    recent.append(sig)
+                    if "Permission denied" in str(st.get("error") or ""):
+                        denied += 1
+                    reason = loop_reason(recent, denied)
+                    if reason and denied < LOOP_DENIALS and last_progress_snap is not None:
+                        # No v4 o executor pode editar via script no `bash`: só mata por repetição
+                        # se o working tree realmente não mudou desde a última verificação.
+                        cur_snap = snapshot(workdir)
+                        if cur_snap != last_progress_snap:
+                            last_progress_snap = cur_snap
+                            recent.clear()
+                            reason = None
+                    if reason:  # cão de guarda do laço: o doom_loop do OpenCode só pega repetição seguida
+                        info["loop"] = reason
+                        proc.kill()
+                        break
                 if kind == "step_finish":
                     info["steps"] += 1
                     tok = part.get("tokens") or {}
@@ -319,56 +572,171 @@ def parse_status(text: str) -> str:
     return "SEM RELATÓRIO"
 
 
+def run_status(info: dict, reported: str) -> str:
+    """TIMEOUT e LAÇO vêm do cão de guarda e valem mais que o relatório (que nem existe nesses casos)."""
+    if info["timeout"]:
+        return "TIMEOUT"
+    if info.get("loop"):
+        return f"LAÇO ({info['loop']})"
+    if info.get("stall"):
+        # Destravamento rodou: vale o relatório da volta de destravamento (BLOQUEADO com a pergunta, ou OK/FALHOU
+        # se o executor seguiu sem dúvida). Se ele travou de novo ou não relatou nada, fica TRAVOU.
+        unblock = info.get("unblock") or {}
+        if unblock.get("stall") or not unblock.get("status") or unblock["status"] == "SEM RELATÓRIO":
+            return "TRAVOU"
+        return unblock["status"]
+    return reported
+
+
+def build_message(spec: str, verify: str | None, dirty_before: dict[str, str]) -> str:
+    """Especificação + verificação + aviso de árvore suja. 29/11/2026: o executor achou mudanças não
+    commitadas que não eram dele e gastou passos tentando entender o diff em vez de editar."""
+    message = spec.strip()
+    if dirty_before:
+        files = sorted(dirty_before)
+        shown = "\n".join(f"- {f}" for f in files[:30])
+        more = f"\n- ... e mais {len(files) - 30}" if len(files) > 30 else ""
+        message += ("\n\nArquivos que JÁ estavam modificados antes de você começar (as mudanças não são "
+                    "suas; não investigue o diff delas, trabalhe por cima do conteúdo atual):\n"
+                    f"{shown}{more}")
+    if verify:
+        message += f"\n\nComando de verificação (rode no fim): {verify}"
+    return message
+
+
+def _unblock(info: dict, wt: Path, model: str, title: str, timeout: int, raw_log: Path, stall_s: int,
+             notify: Callable[[str, dict], None]) -> dict:
+    """Retoma a sessão travada com UNBLOCK_MSG e soma a volta em `info` (textos, passos, tokens, tempo).
+    Devolve o resumo da volta: status relatado, se travou de novo e o log bruto."""
+    notify("destravando", {"trava": info["stall"]})
+    log2 = raw_log.with_name(raw_log.stem + "-destravar.jsonl")
+    msg = UNBLOCK_MSG.format(s=stall_s)
+    i2 = run_executor(msg, wt, model, title + "-destravar", info["session"], timeout, log2,
+                      on_start=lambda pid: notify("destravando", {"pid": pid}), stall_s=stall_s)
+    info["texts"] += i2["texts"]
+    info["steps"] += i2["steps"]
+    info["tokens"] = Counter(info["tokens"]) + Counter(i2["tokens"])
+    info["tools"] = Counter(info["tools"]) + Counter(i2["tools"])
+    info["seconds"] = round(info["seconds"] + i2["seconds"], 1)
+    info["timeout"] = info["timeout"] or i2["timeout"]
+    info["exit"] = i2["exit"]
+    final = i2["texts"][-1].strip() if i2["texts"] else ""
+    return {"status": parse_status(final), "stall": i2.get("stall"), "seconds": i2["seconds"],
+            "loop": i2.get("loop"), "raw_log": str(log2)}
+
+
 def delegate(spec: str, workdir: str | Path = HOME_REPO, verify: str | None = None,
              session: str | None = None, model: str = DEFAULT_MODEL, title: str = "delegar",
              timeout: int = 1800, on_state: Callable[[str, dict], None] | None = None,
-             force: bool = False) -> dict:
-    """Executa uma delegação inteira e devolve o resultado estruturado (ver format_report).
-    on_state(estado, dados) é chamado em 'fila', 'executando' e 'verificando' (usado pelo MCP)."""
+             force: bool = False, lock_tests: bool = False, stall_s: int = STALL_S) -> dict:
+    """Executa uma delegação inteira num git worktree isolado e devolve o resultado estruturado.
+    on_state(estado, dados) é chamado em 'fila', 'executando', 'destravando' e 'verificando' (usado pelo MCP).
+    stall_s: segundos de um passo sem nenhuma ação até o destravamento (0 desliga; ver STALL_S)."""
     scope, warnings = resolve_scope(spec, session, force)
     root = preflight(workdir)
-    message = spec.strip()
-    if verify:
-        message += f"\n\nComando de verificação (rode no fim): {verify}"
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     (LOG_DIR / "delegar").mkdir(parents=True, exist_ok=True)
     raw_log = LOG_DIR / "delegar" / f"{stamp}-{os.getpid()}.jsonl"
     notify = on_state or (lambda *_: None)
 
+    wt: Path | None = None
+    worktree_preserved: str | None = None
+    apply_conflicts: list[str] = []
+    eol_normalized: list[str] = []
+    test_audit: dict | None = None
+    tests_locked_failed = False
+
     with gpu_lock(on_wait=lambda: notify("fila", {})):
         before = snapshot(root)
-        notify("executando", {})
-        info = run_executor(message, root, model, title, session, timeout, raw_log,
-                            on_start=lambda pid: notify("executando", {"pid": pid}))
-    after = snapshot(root)
-    files = changed_files(before, after)
-    notify("verificando", {})
-    vres = run_verify(verify, root) if verify else None
+        message = build_message(spec, verify, before)
+        if before:
+            warnings.append(f"a pasta já tinha {len(before)} arquivo(s) sujo(s) antes do executor "
+                            "(listados para ele na especificação)")
+        wt = _create_worktree(root, stamp)
+        try:
+            _sync_dirty_to_worktree(root, wt, before)
+            lf_before = _capture_lf_files(wt)
+            wt_before = snapshot(wt)
+            notify("executando", {})
+            info = run_executor(message, wt, model, title, session, timeout, raw_log,
+                                on_start=lambda pid: notify("executando", {"pid": pid}), stall_s=stall_s)
+            if info.get("stall") and info.get("session") and not info["timeout"]:
+                info["unblock"] = _unblock(info, wt, model, title, max(60, timeout - int(info["seconds"])),
+                                           raw_log, stall_s, notify)
+
+            wt_after_raw = snapshot(wt)
+            files_raw = changed_files(wt_before, wt_after_raw)
+            eol_normalized = _normalize_crlf_regressions(wt, files_raw, lf_before)
+            if eol_normalized:
+                warnings.append("fim de linha CRLF normalizado de volta para LF em: " + ", ".join(eol_normalized))
+            wt_after = snapshot(wt)
+            files = changed_files(wt_before, wt_after)
+            oos = out_of_scope(files, scope)
+
+            notify("verificando", {})
+            vres = run_verify(verify, wt) if verify else None
+            test_audit = _audit_original_tests(root, wt, files, before, verify)
+            if test_audit:
+                bv = test_audit.get("baseline_verify")
+                if bv and bv["exit"] != 0:
+                    warnings.append("testes pré-existentes foram alterados e a versão original FALHOU na verificação")
+                    if lock_tests:
+                        tests_locked_failed = True
+                else:
+                    warnings.append("arquivo(s) de teste pré-existente(s) alterado(s) pelo executor "
+                                    "(ver seção AUDITORIA DE TESTES ORIGINAIS)")
+
+            tracked = [f for f in files if git(wt, "ls-files", "--", f).stdout.strip()]
+            new = []
+            for f in files:
+                if f in tracked:
+                    continue
+                p = wt / f
+                n = len(p.read_text(encoding="utf-8", errors="replace").splitlines()) if p.is_file() else 0
+                new.append({"path": f, "lines": n})
+            diff_stat = git(wt, "diff", "--stat", "--", *tracked).stdout.strip() if tracked else ""
+
+            should_preserve = False
+            if files:
+                if oos or tests_locked_failed:
+                    should_preserve = True
+                else:
+                    apply_conflicts = _apply_delta_to_root(root, wt, files, before)
+                    if apply_conflicts:
+                        should_preserve = True
+                        warnings.append("conflito ao aplicar no repo principal (modificado durante a execução): "
+                                        + ", ".join(apply_conflicts))
+            if should_preserve:
+                worktree_preserved = str(wt)
+            else:
+                _remove_worktree(root, wt)
+                wt = None
+        except Exception:
+            if wt is not None and wt.exists():
+                _remove_worktree(root, wt)
+            raise
 
     final = info["texts"][-1].strip() if info["texts"] else ""
-    tracked = [f for f in files if git(root, "ls-files", "--", f).stdout.strip()]
-    new = []
-    for f in files:
-        if f in tracked:
-            continue
-        p = root / f
-        n = len(p.read_text(encoding="utf-8", errors="replace").splitlines()) if p.is_file() else 0
-        new.append({"path": f, "lines": n})
     result = {
         "when": stamp, "workdir": str(root), "model": model, "retry": bool(session),
-        "session": info["session"], "status": "TIMEOUT" if info["timeout"] else parse_status(final),
+        "session": info["session"], "status": run_status(info, parse_status(final)),
         "seconds": info["seconds"], "steps": info["steps"], "opencode_exit": info["exit"],
         "tokens": dict(info["tokens"]), "tools": dict(info["tools"]),
         "files": files, "new_files": new,
-        "diff_stat": git(root, "diff", "--stat", "--", *tracked).stdout.strip() if tracked else "",
+        "diff_stat": diff_stat,
         "verify": vres, "verify_exit": vres["exit"] if vres else None,
         "executor_report": final, "raw_log": str(raw_log), "spec_chars": len(spec),
-        "scope": scope, "out_of_scope": out_of_scope(files, scope), "warnings": warnings,
+        "scope": scope, "out_of_scope": oos, "warnings": warnings,
+        "eol_normalized": eol_normalized, "test_audit": test_audit,
+        "tests_locked_failed": tests_locked_failed,
+        "apply_conflicts": apply_conflicts, "worktree_preserved": worktree_preserved,
+        "stall": info.get("stall"), "unblock": info.get("unblock"),
     }
     with (LOG_DIR / "delegar.jsonl").open("a", encoding="utf-8") as m:
         keep = ("when", "workdir", "session", "model", "retry", "status", "seconds", "steps",
-                "tokens", "tools", "files", "spec_chars", "verify_exit", "scope", "out_of_scope")
+                "tokens", "tools", "files", "spec_chars", "verify_exit", "scope", "out_of_scope",
+                "stall", "unblock")
         m.write(json.dumps({k: result[k] for k in keep}, ensure_ascii=False) + "\n")
     return result
 
@@ -393,7 +761,7 @@ def consult(question: str, workdir: str | Path, session: str | None = None, mode
         status = f"STATUS INVÁLIDO ({status})"  # ex.: o modelo copiou o molde "OK | INCONCLUSIVO"
     result = {
         "mode": "consulta", "when": stamp, "workdir": str(root), "model": model, "retry": bool(session),
-        "session": info["session"], "status": "TIMEOUT" if info["timeout"] else status,
+        "session": info["session"], "status": run_status(info, status),
         "seconds": info["seconds"], "steps": info["steps"], "opencode_exit": info["exit"],
         "tokens": dict(info["tokens"]), "tools": dict(info["tools"]), "answer": final,
         "raw_log": str(raw_log), "spec_chars": len(question),
@@ -438,11 +806,33 @@ def format_report(r: dict) -> str:
     lines += [f" {n['path']} (novo, {n['lines']} linhas)" for n in r["new_files"]]
     if r.get("out_of_scope"):
         lines += ["", "-- FORA DO ESCOPO (devolva ou reverta): " + ", ".join(r["out_of_scope"])]
+    if r.get("apply_conflicts"):
+        lines += ["", "-- CONFLITO AO APLICAR NO REPO PRINCIPAL: " + ", ".join(r["apply_conflicts"])]
+    if r.get("worktree_preserved"):
+        lines += ["", f"-- WORKTREE PRESERVADO (repo principal não foi alterado): {r['worktree_preserved']}"]
     lines += [f"-- aviso: {w}" for w in r.get("warnings", [])]
+    if r.get("stall"):
+        u = r.get("unblock") or {}
+        lines += ["", f"-- TRAVA: {r['stall']}; sessão retomada com o pedido de destravamento",
+                  f"   destravamento: status {u.get('status', '?')} em {u.get('seconds', '?')} s"
+                  + (f"; travou de novo ({u['stall']})" if u.get("stall") else "")]
+        if r["status"] == "BLOQUEADO":
+            lines.append("   >> responda a pergunta (NOTAS abaixo) e delegue de novo com --session "
+                         f"{r['session']}")
     if r["verify"]:
         v = r["verify"]
         lines += ["", f"-- verificação (rodada pelo delegar, não pelo executor): exit {v['exit']} em {v['seconds']} s"]
         lines += ["   " + x for x in v["tail"]]
+    if r.get("test_audit"):
+        ta = r["test_audit"]
+        mods = ", ".join(f"{m['path']} (+{m['added']}/-{m['removed']})" for m in ta["modified_tests"])
+        lines += ["", f"-- AUDITORIA DE TESTES ORIGINAIS: {mods}"]
+        bv = ta.get("baseline_verify")
+        if bv:
+            verdict = "PASSOU" if bv["exit"] == 0 else "FALHOU"
+            lines += [f"   testes pré-executor: {verdict} (exit {bv['exit']} em {bv['seconds']} s)"]
+            if bv["exit"] != 0:
+                lines += ["   " + x for x in bv["tail"][-15:]]
     lines += ["", "-- relatório do executor", r["executor_report"] or "(o executor não devolveu texto)",
               "", f"log bruto: {r['raw_log']}"]
     return "\n".join(lines)
@@ -460,8 +850,12 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=1800, help="segundos (padrão 1800)")
     ap.add_argument("--forcar", action="store_true",
                     help=f"passa do limite de {MAX_ROUNDS} execuções por sessão (só com motivo)")
+    ap.add_argument("--travar-testes", action="store_true",
+                    help="falha (código 5) e não aplica no repo se os testes originais falharem após edição de teste")
     ap.add_argument("--consulta", action="store_true",
                     help="modo leitura: o arquivo é uma pergunta; não exige git nem --verify, nada é editado")
+    ap.add_argument("--trava", type=int, default=STALL_S,
+                    help=f"segundos de um passo sem ação até o destravamento (padrão {STALL_S}; 0 desliga)")
     args = ap.parse_args()
 
     spec = sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text(encoding="utf-8")
@@ -483,15 +877,17 @@ def main() -> int:
     try:
         r = delegate(spec, args.workdir, args.verify, args.session, args.model, args.title, args.timeout,
                      on_state=lambda s, _: s == "fila" and print("outra delegação está usando a GPU; na fila..."),
-                     force=args.forcar)
+                     force=args.forcar, lock_tests=args.travar_testes, stall_s=args.trava)
     except DelegarError as e:
         print(f"ERRO: {e}")
         return 2
     print(format_report(r))
     if r["status"] == "TIMEOUT" or r["opencode_exit"] not in (0, None):
         return 3
-    if r["out_of_scope"]:
+    if r["out_of_scope"] or r.get("apply_conflicts"):
         return 4
+    if r.get("tests_locked_failed"):
+        return 5
     return 1 if r["verify_exit"] not in (None, 0) else 0
 
 

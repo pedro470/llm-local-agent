@@ -68,16 +68,15 @@ AG_DIR = Path.home() / ".gemini" / "antigravity"
 AG_AGENTAPI = AG_DIR / "bin" / "agentapi.bat"
 
 mcp = MCPServer("delegar", instructions=(
-    "Delegação de tarefas de código a um modelo local. Padrão: Gemma 4 12B heretic (10 GiB de VRAM, "
-    "contexto de trabalho até ~190K, rápido). Para raciocínio mais difícil em contexto até ~40K, passe "
-    "modelo='llama-local/qwen3.8-27b-normal' (14,5 GiB: só com o PC livre, senão transborda e fica ~10x mais lento). "
-    "Para consulta de pesquisa longa (muitas fontes, até 65K) sem pressa, modelo='llama-local/inkling2-mini-q4' "
-    "(13 GiB, sem transbordo desde 23/11; bom em dados, mas ~7x mais lento que o Qwen e prolixo); não use em edição. "
+    "Delegação de tarefas de código a um modelo local (harness v4: git worktree isolado, guarda de EOL e "
+    "auditoria de testes originais). Padrão: Qwen 3.8 27B (`llama-local/qwen3.8-27b-normal`, 64K de contexto, "
+    "rápido e confiável em código). Para tarefas com muito contexto (até 128K), passe "
+    "modelo='llama-local/inkling2-mini-unbound-v31' (esforço medium no preset). "
     "Use para trabalho MECÂNICO e VERIFICÁVEL: o executor não vê a sua conversa, então a especificação "
-    "precisa ser autossuficiente (arquivos a ler, arquivos a criar/alterar, contrato exato, critério de "
-    "pronto). Sempre passe um comando de verificação. Fluxo: delegar -> status(job_id, aguardar_segundos=240) "
-    "até terminar -> revise o diff com git -> aprove, ou corrija com delegar(..., sessao=<sessão do relatório>). "
-    "Depois de 2 voltas de correção sem acerto, escreva você mesmo."
+    "precisa ser autossuficiente (arquivos a ler, seção '## Arquivos' com '- criar:'/'- alterar:', contrato "
+    "exato e critério de pronto). Sempre passe um comando de verificação. Fluxo: delegar -> "
+    "status(job_id, aguardar_segundos=240) até terminar -> revise o diff com git -> aprove, ou corrija com "
+    "delegar(..., sessao=<sessão do relatório>). Depois de 2 voltas de correção sem acerto, escreva você mesmo."
 ))
 
 
@@ -112,7 +111,8 @@ def _run_job(job: dict) -> None:
                              job["timeout"], on_state=on_state)
         else:
             r = core.delegate(job["spec"], job["workdir"], job["verify"], job["session"],
-                              job["model"], job["title"], job["timeout"], on_state=on_state)
+                              job["model"], job["title"], job["timeout"], on_state=on_state,
+                              lock_tests=job.get("lock_tests", False))
         job.update(state="concluido", result=r, report=core.format_report(r))
     except core.DelegarError as e:
         job.update(state="erro", error=str(e))
@@ -133,6 +133,8 @@ def _describe(job: dict) -> str:
         return head + "\n(cancelado)"
     tip = {"fila": "outra delegação está usando a GPU; este job espera a vez.",
            "executando": "o modelo local está trabalhando.",
+           "destravando": "o executor travou num passo sem ação; a sessão foi retomada pedindo a dúvida "
+                          "em forma de pergunta (se vier BLOQUEADO, responda e delegue com a mesma sessão).",
            "verificando": "o executor terminou; rodando o comando de verificação."}.get(job["state"], "")
     return f"{head}\n{tip}\nChame status de novo com aguardar_segundos para esperar sem gastar turnos."
 
@@ -157,6 +159,9 @@ def delegar(
         f"Padrão: {core.DEFAULT_MODEL}."))] = None,
     titulo: Annotated[str | None, Field(description="Título curto da sessão no OpenCode.")] = None,
     timeout_segundos: Annotated[int, Field(ge=60, le=7200, description="Limite da execução.")] = 1800,
+    travar_testes: Annotated[bool, Field(description=(
+        "Se True, falha e não aplica no repo principal caso o executor altere testes pré-existentes e a "
+        "versão original falhe na verificação."))] = False,
 ) -> str:
     """Delega uma tarefa de código ao modelo local. Devolve um job_id na hora; acompanhe com status."""
     try:
@@ -166,7 +171,7 @@ def delegar(
     job = {"id": uuid.uuid4().hex[:10], "state": "criado", "created": time.time(), "updated": time.time(),
            "spec": especificacao, "workdir": workdir, "verify": verificacao, "session": sessao,
            "model": modelo or core.DEFAULT_MODEL, "title": titulo or "delegar-mcp",
-           "timeout": timeout_segundos, "server_pid": os.getpid()}
+           "timeout": timeout_segundos, "lock_tests": travar_testes, "server_pid": os.getpid()}
     _save(job)
     threading.Thread(target=_run_job, args=(job,), daemon=True, name=f"job-{job['id']}").start()
     out = (f"job_id: {job['id']}\nDisparado em {workdir} com {job['model']}. "

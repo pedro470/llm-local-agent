@@ -18,15 +18,20 @@ import time
 from pathlib import Path
 from typing import Any
 
-OPENCODE_DB = Path(os.environ.get("OPENCODE_DB") or Path.home() / ".local/share/opencode/opencode.db")
+# OPENCODE_DB aceita vários bancos separados por ";" (30/11/2026): OpenCodes isolados (XDG_DATA_HOME próprio,
+# como o A/B em llm\isolado) gravam em outro banco. A sessão "viva" é a atualizada por último entre todos.
+_GLOBAL_DB = Path.home() / ".local/share/opencode/opencode.db"
+OPENCODE_DBS = [Path(p) for p in (os.environ.get("OPENCODE_DB") or str(_GLOBAL_DB)).split(";") if p.strip()]
+OPENCODE_DB = OPENCODE_DBS[0]
 TOOL_OUT_CHARS = 400
 
 
-def _connect() -> sqlite3.Connection | None:
-    if not OPENCODE_DB.is_file():
+def _connect(db: Path | None = None) -> sqlite3.Connection | None:
+    db = db or OPENCODE_DB
+    if not db.is_file():
         return None
     try:
-        con = sqlite3.connect(f"file:{OPENCODE_DB.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
         con.execute("PRAGMA query_only = 1")
         return con
     except sqlite3.Error:
@@ -96,8 +101,16 @@ def _model_id(raw: Any) -> str:
 
 
 def read_opencode_live(session_id: str | None = None, *, active_window_s: float = 20.0) -> dict[str, Any] | None:
-    """Estado da sessão do OpenCode no formato `live_generation` (ou None se não houver banco/sessão)."""
-    con = _connect()
+    """Estado da sessão do OpenCode no formato `live_generation` (ou None se não houver banco/sessão).
+    Com vários bancos, vence a sessão ativa; entre ativas (ou nenhuma), a atualizada por último."""
+    states = [s for db in OPENCODE_DBS if (s := _read_live_db(db, session_id, active_window_s))]
+    if not states:
+        return None
+    return max(states, key=lambda s: (bool(s.get("active")), float(s.get("epoch") or 0)))
+
+
+def _read_live_db(db: Path, session_id: str | None, active_window_s: float) -> dict[str, Any] | None:
+    con = _connect(db)
     if con is None:
         return None
     try:
@@ -170,17 +183,22 @@ def read_opencode_live(session_id: str | None = None, *, active_window_s: float 
 
 
 def find_session(title: str) -> str | None:
-    """ID da sessão mais recente com esse título."""
-    con = _connect()
-    if con is None:
-        return None
-    try:
-        row = con.execute("SELECT id FROM session_v2 WHERE title = ? ORDER BY time_created DESC LIMIT 1", (title,)).fetchone()
-        return row[0] if row else None
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
+    """ID da sessão mais recente com esse título (em qualquer um dos bancos)."""
+    best: tuple[float, str] | None = None
+    for db in OPENCODE_DBS:
+        con = _connect(db)
+        if con is None:
+            continue
+        try:
+            row = con.execute("SELECT id, time_created FROM session_v2 WHERE title = ? "
+                              "ORDER BY time_created DESC LIMIT 1", (title,)).fetchone()
+            if row and (best is None or float(row[1] or 0) > best[0]):
+                best = (float(row[1] or 0), row[0])
+        except sqlite3.Error:
+            pass
+        finally:
+            con.close()
+    return best[1] if best else None
 
 
 def session_trace(session_id: str) -> dict[str, Any] | None:

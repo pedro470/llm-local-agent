@@ -16,7 +16,7 @@ Use este fluxo sempre que montar ou auditar um benchmark comparativo em `C:\User
 3. Configurar `sys.stdout.reconfigure(encoding="utf-8")` e gerenciar o `llama-server.exe` via Windows Job Object (`KILL_ON_JOB_CLOSE`).
 
 ## 2. Bancada 1 — Hardware, Backend e WDDM
-1. Medir o backend ideal por arquitetura (Gemma 4 em **Vulkan** sem twitch overlay; Qwen 3.8 / MoEs DeltaNet+MTP em **ROCm** com `HIP_BIN` no `PATH`).
+1. Backend padrão: **Vulkan** para todos os modelos desde 24/11/2026 (sem a camada do Twitch). ROCm (com `HIP_BIN` no `PATH`) só entra como comparação explícita.
 2. Ao calibrar `--n-cpu-moe`, extrair `Vulkan_Host` dos logs e calcular `spill_real = max(0, Shared - Vulkan_Host)`.
    Exceção: buffer de host que falha ao fixar memória (`Failed to allocate pinned memory`) vai para RAM comum e some
    do `Shared`; então compare também a demanda do `Vulkan0` (model + KV + compute) com a VRAM livre.

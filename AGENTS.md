@@ -21,15 +21,15 @@ de troubleshooting. Tudo offline, tudo local.
   `C:\Users\plepl\llm\src\build-vulkan.cmd`; cópia em `vulkan-b12816-tau`). O #32898 (viés compacto) e o grafo do Inkling
   (#33053) já são upstream. O build local anterior (`5d76f94`) está em `vulkan-local-5d76f94`. Provas em
   `logs/atualizacao-b12828-20261128/RESULTADO.md`.
-  **Não use release ≥ b12818 até o #29791 (Vulkan com escala de quantização) sair:** o #28898 faz o Vulkan recusar matmul
-  com escala, e os 48 experts nvfp4 do Inkling (10,9 GB) caem na CPU. Ao atualizar, rode `llama-fit-params` no Inkling e
-  confira zero `using CPU instead`.
+  Releases ≥ b12887 já têm o #29791 (o b12818–b12886 jogava experts nvfp4 na CPU), mas em 01/12 o b12910 e o b12911 + PRs
+  foram ~5% mais lentos no Inkling: só troque se um bench no roteador (Q4, 40K) superar 699 pp / 27,5 tg
+  (`logs/backend-inkling-20261201/`). Ao atualizar, rode `llama-fit-params` no Inkling e confira zero `using CPU instead`.
   Backend oficial: **Vulkan** (decidido pelo usuário em 05/11/2026; 210 s contra 233 s na bateria).
   `AGENT_BACKEND=rocm` usa o build ROCm, que precisa do HIP SDK 7.2 (`C:\Program Files\AMD\ROCm\7.2\bin`).
 - **Modelos**: em `C:\Users\plepl\llm\models\`, um GGUF solto (o nome do arquivo é o do modelo) ou uma pasta
   com um GGUF de pesos (o nome da pasta é o do modelo; LoRA e mmproj não contam).
 - **Só três modelos no disco desde 25/11/2026** (decisão do usuário, "o resto não se pagou"): Qwen 3.8 27B normal,
-  Inkling 2 Mini unbound (base Q4_K_M + LoRA) e Cyber-Tiel 35B. Gemma 4 (12B heretic e 26B-A4B) e Bonsai 2.5 foram
+  Inkling 2 Mini Unbound v3.1 (Q4_K_M mesclado; o base + LoRA v2 saiu em 02/12) e Cyber-Tiel 35B. Gemma 4 (12B heretic e 26B-A4B) e Bonsai 2.5 foram
   apagados (~27 GiB); o `models.ini` e o `opencode.json` só expõem esses três presets. Não sugerir baixar outros.
 - **Modelo oficial**: `qwen3.8-27b` desde 25/11/2026 (escolha do usuário; também padrão do OpenCode e da delegação).
   A bateria `evals/prompt_traps.py` passou com ele em 25/11/2026: 27/27 no Vulkan (`logs/prompt_traps-qwen-20261125.log`;
@@ -109,6 +109,16 @@ A partir da Fase 5, o formato de atuação é de **Pair Programming Ativo**:
   - Em 25/11/2026 saíram do disco: Gemma 4 12B heretic, Gemma 4 26B-A4B e Bonsai 2.5 (o Qwen uncensored e o Tiel
     sem "cyber" já tinham saído). Fica só o Qwen normal (acima), o Cyber-Tiel e o Inkling (abaixo).
   - **Inkling 2 Mini (`C:\Users\plepl\llm\models\`)**:
+    - **Desde 02/12/2026 só o Unbound v3.1** (`inkling2-mini-unbound-v3.1/`, 16,55 GiB, preset `inkling2-mini-unbound-v31`):
+      `reasoning-effort = medium` (0,7; o template usa 0,9 por padrão), **sem** `reasoning-budget` (re-arma a cada bloco de
+      thinking, #32836), sampler oficial (temp 1.0 / top-p 1.0 / top-k 0 / min-p 0, sem penalidades; desde 02/12, decisão
+      do usuário), 128K, KV q8, ub512, experts de `blk.(0..5|20..23)` na CPU. No A/B do delegado
+      (`logs/ab-inkling-20261201/RESULTADO.md`): o preset antigo fez 0/3; v3.1 + medium com o sampler do card (0.6) fez 3/3
+      ajustando os dados do teste; com o oficial, 2 OK (uma 13/0 consertando a causa no código) + 1 BLOQUEADO bem
+      diagnosticado, sem loop, mas mais lento (16–21 min contra 10–11). Esforço low fechou 3/3 em 9–14 min, com uma
+      omissão (um teste pedido a menos): bom para tarefa mecânica.
+      `reasoning_effort` numérico no corpo da requisição é ignorado: use string ou `chat_template_kwargs`.
+      O histórico abaixo é do base + LoRA v2, apagado em 02/12 (o UD-Q8_K_XL também foi testado e apagado em 01/12).
     - `inkling2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf` (15,47 GiB, Looped MoE no Vulkan: `blk.6..17` rodam 3× por token e ficam na VRAM) + `Inkling-2-Mini-Unbound-v2-LoRA-r64.gguf` (0,13 GiB, aplicado via `--lora` no preset `inkling2-mini-q4-unbound`).
       Preset desde 24/11/2026 (os dois): experts de `blk.(0|1|2|3|20|21|22|23)` na CPU + `ubatch-size = 512`, com 65K de contexto
       (o `-unbound` passou a **128K em 25/11/2026**: prompt de 120K com agulhas 3/3, pico de 13,82 GiB dedicados, pp ~400 t/s,
