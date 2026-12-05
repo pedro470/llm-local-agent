@@ -28,13 +28,18 @@ de troubleshooting. Tudo offline, tudo local.
   `AGENT_BACKEND=rocm` usa o build ROCm, que precisa do HIP SDK 7.2 (`C:\Program Files\AMD\ROCm\7.2\bin`).
 - **Modelos**: em `C:\Users\plepl\llm\models\`, um GGUF solto (o nome do arquivo é o do modelo) ou uma pasta
   com um GGUF de pesos (o nome da pasta é o do modelo; LoRA e mmproj não contam).
-- **Só três modelos no disco desde 25/11/2026** (decisão do usuário, "o resto não se pagou"): Qwen 3.8 27B normal,
-  Inkling 2 Mini Unbound v3.1 (Q4_K_M mesclado; o base + LoRA v2 saiu em 02/12) e Cyber-Tiel 35B. Gemma 4 (12B heretic e 26B-A4B) e Bonsai 2.5 foram
-  apagados (~27 GiB); o `models.ini` e o `opencode.json` só expõem esses três presets. Não sugerir baixar outros.
-- **Modelo oficial**: `qwen3.8-27b` desde 25/11/2026 (escolha do usuário; também padrão do OpenCode e da delegação).
-  A bateria `evals/prompt_traps.py` passou com ele em 25/11/2026: 27/27 no Vulkan (`logs/prompt_traps-qwen-20261125.log`;
-  antes: `gemma4-12b`, 18/18, e `gemma4-12b-heretic`).
-  No código: `OFFICIAL_MODEL` em `agent/llama_server.py`. Trocar de modelo é decisão do usuário.
+- **Desde 05/12/2026, só o Qwen 4 e o Inkling no disco** (decisão do usuário: "aceitar a limitação de hardware"):
+  Qwen 4 35B-A3B (`qwen4-35b-a3b/`, Q4_K_M ggml-org + MTP), servido como normal e como abliterated (o mesmo base +
+  `abliteration-lora-mrfakename.gguf`, LoRA rank 1 de 61 MiB, via `lora =` no preset), cada um com preset de 128K e
+  256K, e o Inkling 2 Mini Unbound v3.1. O Qwen 3.8 27B (denso, 64K), o Cyber-Tiel 35B, o abliterated VAL-APEX (órfão)
+  e o abliterated UD-Q4_K_M da SC117 foram apagados (~95 GB; backups dos presets em `models.ini.bak-20261205` e
+  `opencode.json.bak-20261205`). O LoRA não foi testado sobre este Q4_K_M: o usuário testa usando. Antes: Gemma 4 e
+  Bonsai saíram em 25/11. Não sugerir baixar outros modelos.
+- **Modelo oficial**: `qwen4-35b-a3b` desde 05/12/2026 (escolha do usuário; padrão do OpenCode, da delegação e dos
+  agentes `delegado`/`consulta`: preset `qwen4-35b-128k`). Bateria `evals/prompt_traps.py`: 27/27 em 04/12
+  (`logs/prompt_traps-qwen4-20261204.log`). No código: `OFFICIAL_MODEL` e `MODEL_ARGS` (o `-ot` dos experts na CPU)
+  em `agent/llama_server.py`; `DEFAULT_MODEL` e os apelidos `normal`, `normal-256k`, `abl`, `abl-256k` e `inkling`
+  (com `#esforço` opcional) em `tools/delegar.py`. Trocar de modelo é decisão do usuário.
 - **Agente**: Python 3.12 + SDK `mcp` 2.3.0. `agent/main.py` sobe o `llama-server` (filho, num Job Object)
   e o `agent/mcp_server.py` (stdio); a confirmação humana é por elicitation do MCP; a cerca fica em `agent/guard.py`.
 - **Ambiente Python**: `.venv` na raiz do projeto, recriado do `requirements.txt` (`py -3.12 -m venv .venv`).
@@ -107,7 +112,9 @@ A partir da Fase 5, o formato de atuação é de **Pair Programming Ativo**:
     livre: não passe de 6144. Diagnóstico: `selected slot by LRU` seguido de prefill grande e `removing oldest entry`
     no `router.log`. O `sleep-idle` (900 s) descarrega o modelo e leva o cache junto.
   - Em 25/11/2026 saíram do disco: Gemma 4 12B heretic, Gemma 4 26B-A4B e Bonsai 2.5 (o Qwen uncensored e o Tiel
-    sem "cyber" já tinham saído). Fica só o Qwen normal (acima), o Cyber-Tiel e o Inkling (abaixo).
+    sem "cyber" já tinham saído). **Em 05/12/2026 saíram o Qwen 3.8 27B normal e o Cyber-Tiel** (os dois itens acima
+    ficam como histórico; a lição do `cache-ram` com subagentes vale para qualquer preset). Ficam o Qwen 4
+    (`logs/qwen4-20261204/RESULTADO.md`) e o Inkling (abaixo).
   - **Inkling 2 Mini (`C:\Users\plepl\llm\models\`)**:
     - **Desde 02/12/2026 só o Unbound v3.1** (`inkling2-mini-unbound-v3.1/`, 16,55 GiB, preset `inkling2-mini-unbound-v31`):
       `reasoning-effort = medium` (0,7; o template usa 0,9 por padrão), **sem** `reasoning-budget` (re-arma a cada bloco de

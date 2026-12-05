@@ -6,7 +6,9 @@ pasta (repositório git) e um comando de verificação; recebe de volta o relat�
 
 Ferramentas
   delegar(...)          dispara a tarefa e devolve um job_id na hora (a execução leva minutos)
-  status(job_id, ...)   estado do job; quando termina, o relatório (pode esperar até 4 min por chamada)
+  status(job_id, ...)   estado do job; quando termina, o relatório (pode esperar até 4 min por chamada);
+                        no modo conversa, volta na hora com a pergunta do executor
+  responder(job_id, ..) responde a pergunta pendente (modo conversa); o executor segue no mesmo ponto
   cancelar(job_id)      mata o executor
   modelos()             modelos do roteador local e qual está carregado na VRAM
   antigravity(...)      manda um prompt a um agente do Antigravity (Gemini) — o caminho cruzado
@@ -69,9 +71,10 @@ AG_AGENTAPI = AG_DIR / "bin" / "agentapi.bat"
 
 mcp = MCPServer("delegar", instructions=(
     "Delegação de tarefas de código a um modelo local (harness v4: git worktree isolado, guarda de EOL e "
-    "auditoria de testes originais). Padrão: Qwen 3.8 27B (`llama-local/qwen3.8-27b-normal`, 64K de contexto, "
-    "rápido e confiável em código). Para tarefas com muito contexto (até 128K), passe "
-    "modelo='llama-local/inkling2-mini-unbound-v31' (esforço medium no preset). "
+    "auditoria de testes originais). Modelos (parâmetro modelo, apelido ou llama-local/<preset>): 'normal' "
+    "(padrão, Qwen 4 35B-A3B, 128K), 'normal-256k', 'abl' (Qwen 4 abliterated, 128K), 'abl-256k' e 'inkling' "
+    "(Inkling 2 Mini, 128K, mais lento). Sufixo #esforço opcional no Qwen 4: off/low/high/xhigh (ex.: 'abl#low'). "
+    "Use 256K só quando o contexto passar de 128K (mais experts na CPU, prefill mais lento). "
     "Use para trabalho MECÂNICO e VERIFICÁVEL: o executor não vê a sua conversa, então a especificação "
     "precisa ser autossuficiente (arquivos a ler, seção '## Arquivos' com '- criar:'/'- alterar:', contrato "
     "exato e critério de pronto). Sempre passe um comando de verificação. Fluxo: delegar -> "
@@ -92,7 +95,16 @@ def _save(job: dict) -> None:
     JOBS.mkdir(parents=True, exist_ok=True)
     tmp = _job_path(job["id"]).with_suffix(".tmp")
     tmp.write_text(json.dumps(job, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, _job_path(job["id"]))
+    # No Windows o replace falha ("Acesso negado") se outro leitor (status de outro cliente, antivírus) segura o
+    # destino naquele instante; sem as novas tentativas a exceção derrubava a thread do job.
+    for attempt in range(20):
+        try:
+            os.replace(tmp, _job_path(job["id"]))
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def _load(job_id: str) -> dict | None:
@@ -112,7 +124,8 @@ def _run_job(job: dict) -> None:
         else:
             r = core.delegate(job["spec"], job["workdir"], job["verify"], job["session"],
                               job["model"], job["title"], job["timeout"], on_state=on_state,
-                              lock_tests=job.get("lock_tests", False))
+                              lock_tests=job.get("lock_tests", False),
+                              conversa=job["id"] if job.get("conversa") else None)
         job.update(state="concluido", result=r, report=core.format_report(r))
     except core.DelegarError as e:
         job.update(state="erro", error=str(e))
@@ -131,6 +144,11 @@ def _describe(job: dict) -> str:
         return head + "\nERRO: " + job["error"]
     if job["state"] == "cancelado":
         return head + "\n(cancelado)"
+    if job["state"] == "pergunta" and job.get("pergunta"):
+        return (head + "\n\n" + core.format_pergunta(job["pergunta"], job["id"])
+                + f"\n\nResponda com responder(job_id='{job['id']}', resposta=...). Uma regra de prioridade curta "
+                  "(\"testes existentes valem mais que os números da especificação\") costuma bastar. Depois, "
+                  "volte a chamar status.")
     tip = {"fila": "outra delegação está usando a GPU; este job espera a vez.",
            "executando": "o modelo local está trabalhando.",
            "destravando": "o executor travou num passo sem ação; a sessão foi retomada pedindo a dúvida "
@@ -155,13 +173,16 @@ def delegar(
     sessao: Annotated[str | None, Field(description=(
         "ID de sessão (ses_...) de um relatório anterior, para uma volta de correção com o contexto mantido."))] = None,
     modelo: Annotated[str | None, Field(description=(
-        "Modelo do roteador local, no formato llama-local/<id> (veja a ferramenta modelos). "
-        f"Padrão: {core.DEFAULT_MODEL}."))] = None,
+        "Apelido (" + ", ".join(core.MODEL_ALIASES) + ") ou llama-local/<id> (veja a ferramenta modelos); "
+        f"sufixo #esforço opcional (ex.: 'abl#low'). Padrão: {core.DEFAULT_MODEL}."))] = None,
     titulo: Annotated[str | None, Field(description="Título curto da sessão no OpenCode.")] = None,
     timeout_segundos: Annotated[int, Field(ge=60, le=7200, description="Limite da execução.")] = 1800,
     travar_testes: Annotated[bool, Field(description=(
         "Se True, falha e não aplica no repo principal caso o executor altere testes pré-existentes e a "
         "versão original falhe na verificação."))] = False,
+    conversa: Annotated[bool, Field(description=(
+        "Se True, o executor pode te perguntar no meio da tarefa em vez de parar com BLOQUEADO: status "
+        "volta na hora com a pergunta e você responde com responder. Ele espera até 10 min por resposta."))] = False,
 ) -> str:
     """Delega uma tarefa de código ao modelo local. Devolve um job_id na hora; acompanhe com status."""
     try:
@@ -170,11 +191,13 @@ def delegar(
         return f"ERRO: {e}"
     job = {"id": uuid.uuid4().hex[:10], "state": "criado", "created": time.time(), "updated": time.time(),
            "spec": especificacao, "workdir": workdir, "verify": verificacao, "session": sessao,
-           "model": modelo or core.DEFAULT_MODEL, "title": titulo or "delegar-mcp",
-           "timeout": timeout_segundos, "lock_tests": travar_testes, "server_pid": os.getpid()}
+           "model": core.resolve_model(modelo), "title": titulo or "delegar-mcp",
+           "timeout": timeout_segundos, "lock_tests": travar_testes, "conversa": conversa,
+           "server_pid": os.getpid()}
     _save(job)
     threading.Thread(target=_run_job, args=(job,), daemon=True, name=f"job-{job['id']}").start()
-    out = (f"job_id: {job['id']}\nDisparado em {workdir} com {job['model']}. "
+    out = (f"job_id: {job['id']}\nDisparado em {workdir} com {job['model']}"
+           + (" (modo conversa: o status volta na hora se ele perguntar)" if conversa else "") + ". "
            f"Acompanhe com status(job_id='{job['id']}', aguardar_segundos={MAX_WAIT}).")
     return _tap_rpc("delegar", {"pasta": workdir, "modelo": job["model"], "titulo": job["title"], "spec": especificacao[:300]}, out)
 
@@ -187,7 +210,9 @@ def consultar(
     pasta: Annotated[str | None, Field(description=(
         "Pasta de trabalho (não precisa ser git). Vazio = a pasta onde este servidor foi iniciado."))] = None,
     sessao: Annotated[str | None, Field(description="ID de sessão (ses_...) para uma pergunta de seguimento.")] = None,
-    modelo: Annotated[str | None, Field(description=f"llama-local/<id>. Padrão: {core.DEFAULT_MODEL}.")] = None,
+    modelo: Annotated[str | None, Field(description=(
+        "Apelido (" + ", ".join(core.MODEL_ALIASES) + ") ou llama-local/<id>; sufixo #esforço opcional. "
+        f"Padrão: {core.DEFAULT_MODEL}."))] = None,
     timeout_segundos: Annotated[int, Field(ge=60, le=1800, description="Limite da execução.")] = 900,
 ) -> str:
     """Pede ao modelo local uma leitura com resumo (logs, hashes, configs), sem editar. Devolve um job_id; acompanhe com status."""
@@ -197,7 +222,7 @@ def consultar(
         return f"ERRO: {e}"
     job = {"id": uuid.uuid4().hex[:10], "state": "criado", "created": time.time(), "updated": time.time(),
            "mode": "consulta", "spec": pergunta, "workdir": workdir, "verify": None, "session": sessao,
-           "model": modelo or core.DEFAULT_MODEL, "title": "consulta-mcp",
+           "model": core.resolve_model(modelo), "title": "consulta-mcp",
            "timeout": timeout_segundos, "server_pid": os.getpid()}
     _save(job)
     threading.Thread(target=_run_job, args=(job,), daemon=True, name=f"job-{job['id']}").start()
@@ -218,9 +243,29 @@ async def status(
         job = _load(job_id)
         if job is None:
             return f"ERRO: job {job_id} não existe."
-        if job["state"] in ("concluido", "erro", "cancelado") or time.monotonic() >= deadline:
+        if job["state"] in ("concluido", "erro", "cancelado", "pergunta") or time.monotonic() >= deadline:
             return _tap_rpc("status", {"job_id": job_id, "aguardar_segundos": aguardar_segundos}, _describe(job))
         await asyncio.sleep(3)
+
+
+@mcp.tool()
+def responder(
+    job_id: Annotated[str, Field(description="O job_id (modo conversa) com pergunta pendente.")],
+    resposta: Annotated[str, Field(description=(
+        "A resposta ao executor. Prefira uma decisão ou regra de prioridade, em poucas linhas; ele segue a "
+        "tarefa no mesmo ponto com isso."))],
+) -> str:
+    """Responde a pergunta pendente de um job em modo conversa. Depois, acompanhe com status."""
+    job = _load(job_id)
+    if job is None:
+        return f"ERRO: job {job_id} não existe."
+    if not job.get("conversa"):
+        return f"ERRO: o job {job_id} não está em modo conversa."
+    out = core.conversa_responder(core.conversa_dir(job_id), resposta)
+    if not out.startswith("ERRO") and job["state"] == "pergunta":
+        job.update(state="executando", pergunta=None, updated=time.time())  # status não devolve a mesma pergunta
+        _save(job)
+    return _tap_rpc("responder", {"job_id": job_id, "resposta": resposta[:300]}, out)
 
 
 @mcp.tool()
@@ -253,7 +298,11 @@ def modelos() -> str:
     lines = []
     for m in data:
         st = (m.get("status") or {}).get("value", "?")
-        lines.append(f"llama-local/{m['id']}  [{st}]" + ("  (padrão)" if f"llama-local/{m['id']}" == core.DEFAULT_MODEL else ""))
+        full = f"llama-local/{m['id']}"
+        alias = [a for a, v in core.MODEL_ALIASES.items() if v == full and "-" not in a] or \
+                [a for a, v in core.MODEL_ALIASES.items() if v == full]
+        lines.append(f"{full}  [{st}]" + (f"  apelido: {alias[0]}" if alias else "")
+                     + ("  (padrão)" if full == core.DEFAULT_MODEL else ""))
     return _tap_rpc("modelos", {}, "\n".join(lines))
 
 

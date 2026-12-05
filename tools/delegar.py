@@ -54,12 +54,34 @@ LOG_DIR = HOME_REPO / "logs"
 DEFAULT_CLI = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/ai.opencode.desktop/resources/opencode-cli.exe"
 OPENCODE_CLI = Path(os.environ.get("OPENCODE_CLI", DEFAULT_CLI))
 ROUTER_URL = os.environ.get("DELEGAR_ROUTER_URL", "http://127.0.0.1:8080")
-# 25/11/2026: só três modelos ficaram no disco (Qwen 27B, Inkling unbound, Cyber-Tiel); o Gemma saiu.
-# Padrão: Qwen 27B (14,5 GiB, 64K), que ocupa a GPU inteira. LIGHT_MODEL ficou igual ao padrão
-# (não há mais um modelo leve); QWEN_MODEL fica como alias.
-DEFAULT_MODEL = "llama-local/qwen3.8-27b-normal"
+# 05/12/2026: Qwen 3.8 27B e Cyber-Tiel saíram do disco. Ficam o Qwen 4 35B-A3B (normal e abliterated, 128K e
+# 256K) e o Inkling. Padrão: Qwen 4 normal 128K. LIGHT_MODEL e QWEN_MODEL ficam como aliases do padrão.
+DEFAULT_MODEL = "llama-local/qwen4-35b-128k"
 LIGHT_MODEL = DEFAULT_MODEL
 QWEN_MODEL = DEFAULT_MODEL
+# Apelidos aceitos pela CLI e pelo MCP (além do nome completo llama-local/<preset>). Sufixo #<esforço> passa adiante
+# (ex.: abl#low); o Qwen 4 aceita off/low/high/xhigh, e o padrão do opencode.json é high.
+MODEL_ALIASES = {
+    "normal": "llama-local/qwen4-35b-128k",
+    "normal-128k": "llama-local/qwen4-35b-128k",
+    "normal-256k": "llama-local/qwen4-35b-256k",
+    "abl": "llama-local/qwen4-35b-abl-128k",
+    "abl-128k": "llama-local/qwen4-35b-abl-128k",
+    "abl-256k": "llama-local/qwen4-35b-abl-256k",
+    "inkling": "llama-local/inkling2-mini-unbound-v31",
+}
+
+
+def resolve_model(name: str | None) -> str:
+    """Apelido ou preset -> llama-local/<preset>[#esforço]. Vazio = padrão."""
+    if not name:
+        return DEFAULT_MODEL
+    base, sep, variant = name.strip().partition("#")
+    if base in MODEL_ALIASES:
+        base = MODEL_ALIASES[base]
+    elif not base.startswith("llama-local/"):
+        base = f"llama-local/{base}"
+    return base + (sep + variant if variant else "")
 ARGV_LIMIT = 20_000  # acima disso a especificação vai como anexo (--file), longe do limite de 32k do Windows
 # Raízes onde a delegação pode escrever (separadas por ;). Padrão: a pasta do usuário.
 ALLOWED_ROOTS = [Path(p).resolve() for p in
@@ -67,6 +89,17 @@ ALLOWED_ROOTS = [Path(p).resolve() for p in
 # Travas que antes eram só texto na skill (valem para qualquer cliente: CLI, MCP, Codex, Antigravity).
 MAX_ROUNDS = 3        # 1 execução + 2 voltas de correção por sessão; depois disso o arquiteto assume
 SPEC_WARN_LINES = 60  # acima disso a especificação provavelmente está do tamanho do código
+
+# 05/12/2026: modo conversa (opt-in, --conversa ID). O executor ganha a ferramenta arquiteto_perguntar
+# (tools/arquiteto_mcp.py, injetada por OPENCODE_CONFIG_CONTENT, sem tocar no opencode.json global) e o agente
+# delegado-conversa. A pergunta bloqueia o passo até o arquiteto responder; a tarefa segue no mesmo ponto.
+CONV_DIR = LOG_DIR / "delegar" / "conversa"
+ARQUITETO_MCP = Path(__file__).resolve().parent / "arquiteto_mcp.py"
+CONV_AGENT = "delegado-conversa"
+CONV_MAX_PERGUNTAS = 3
+# Espera máxima por resposta: 600 s foi o testado no spike (OpenCode 2.4.2) e fica abaixo dos 900 s do sleep-idle do
+# roteador, que descarregaria o modelo e o cache.
+CONV_ESPERA_S = 600
 
 
 class DelegarError(Exception):
@@ -165,9 +198,11 @@ def changed_files(before: dict[str, str], after: dict[str, str]) -> list[str]:
 
 # ---------------------------------------------------------------- worktree, EOL e auditoria de testes (v4)
 
-def _create_worktree(root: Path, stamp: str) -> Path:
-    """Cria um git worktree destacado em HEAD dentro do diretório temporário do sistema."""
-    wt = Path(tempfile.gettempdir()) / f"delegar-wt-{stamp}-{os.getpid()}"
+def _create_worktree(root: Path, stamp: str, path: Path | None = None) -> Path:
+    """Cria um git worktree destacado em HEAD dentro do diretório temporário do sistema.
+    path: caminho exato (volta com --session: o OpenCode amarra a sessão à pasta onde ela nasceu e recusa
+    retomá-la em outra, com "Location not found")."""
+    wt = path or Path(tempfile.gettempdir()) / f"delegar-wt-{stamp}-{os.getpid()}"
     r = git(root, "worktree", "add", "--detach", str(wt), "HEAD")
     if r.returncode != 0:
         msg = (r.stderr or r.stdout).strip()
@@ -353,6 +388,14 @@ UNBLOCK_MSG = (
     "por frase, dizendo qual escolheria). Não edite nada antes de devolver a pergunta;\n"
     "(b) se não havia dúvida, continue a tarefa agora, com edições pequenas, e rode a verificação."
 )
+UNBLOCK_MSG_CONVERSA = (  # modo conversa: a dúvida vira pergunta pela ferramenta, não fim de execução
+    "Você passou {s} segundos só raciocinando, sem nenhuma ação. Isso costuma ser uma dúvida circular. "
+    "Não retome esse raciocínio. Faça UMA destas:\n"
+    "(a) se a dúvida é de interpretação (a especificação é ambígua ou contradiz um teste existente), pergunte "
+    "agora com a ferramenta arquiteto_perguntar: a dúvida em uma frase, as opções (no máximo 3) e a sua "
+    "recomendação. Não edite nada antes da resposta; com ela, siga a tarefa;\n"
+    "(b) se não havia dúvida, continue a tarefa agora, com edições pequenas, e rode a verificação."
+)
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -373,9 +416,83 @@ def loop_reason(recent: deque[str], denied: int) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------- modo conversa
+
+def conversa_dir(conv_id: str) -> Path:
+    if not conv_id or not all(c.isalnum() or c in "-_" for c in conv_id):
+        raise DelegarError(f"id de conversa inválido: {conv_id!r} (use letras, números, - e _)")
+    return CONV_DIR / conv_id
+
+
+def conversa_env(conv: Path) -> dict[str, str]:
+    """Variáveis que ligam o MCP arquiteto só neste processo do OpenCode (timeout de ferramenta folgado,
+    sem Code Mode, que o agente nega)."""
+    py = Path(sys.executable)
+    server = {"type": "local", "command": [str(py), str(ARQUITETO_MCP)], "codemode": False,
+              "timeout": (CONV_ESPERA_S + 60) * 1000,
+              "environment": {"PYTHONIOENCODING": "utf-8", "DELEGAR_CONVERSA_DIR": str(conv),
+                              "DELEGAR_MAX_PERGUNTAS": str(CONV_MAX_PERGUNTAS),
+                              "DELEGAR_ESPERA_S": str(CONV_ESPERA_S)}}
+    return {"OPENCODE_CONFIG_CONTENT": json.dumps({"mcp": {"servers": {"arquiteto": server}}})}
+
+
+def conversa_pendente(conv: Path) -> dict | None:
+    """A pergunta que espera resposta agora, ou None."""
+    p = conv / "pendente"
+    if not p.exists():
+        return None
+    try:
+        n = int(p.read_text(encoding="utf-8").strip())
+        return json.loads((conv / f"pergunta-{n}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def conversa_responder(conv: Path, texto: str) -> str:
+    """Grava a resposta da pergunta pendente. Devolve uma linha de confirmação (ou erro)."""
+    q = conversa_pendente(conv)
+    if q is None:
+        return "ERRO: não há pergunta pendente nesta conversa (já respondida, expirada ou a execução acabou)."
+    texto = texto.strip()
+    if not texto:
+        return "ERRO: resposta vazia."
+    path = conv / f"resposta-{q['n']}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"n": q["n"], "resposta": texto, "quando": datetime.now().isoformat(timespec="seconds")},
+                              ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+    return f"resposta {q['n']} entregue ao executor ({len(texto)} caracteres)."
+
+
+def format_pergunta(q: dict, conv_id: str) -> str:
+    lines = [f"== PERGUNTA {q['n']} DO EXECUTOR (conversa {conv_id})", q["pergunta"]]
+    lines += [f"  opção {i}: {o}" for i, o in enumerate(q.get("opcoes") or [], 1)]
+    if q.get("recomendacao"):
+        lines.append(f"  recomendação dele: {q['recomendacao']}")
+    lines.append(f"Ele espera até {CONV_ESPERA_S} s; depois disso devolve BLOQUEADO.")
+    return "\n".join(lines)
+
+
+def conversa_resumo(conv: Path) -> list[dict]:
+    """Perguntas, respostas e quanto cada uma esperou (para o relatório e a métrica)."""
+    out = []
+    for qp in sorted(conv.glob("pergunta-*.json"), key=lambda p: int(p.stem.split("-")[1])):
+        q = json.loads(qp.read_text(encoding="utf-8"))
+        rp = conv / f"resposta-{q['n']}.json"
+        a = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else None
+        wait = None
+        if a:
+            wait = (datetime.fromisoformat(a["quando"]) - datetime.fromisoformat(q["quando"])).total_seconds()
+        out.append({"n": q["n"], "pergunta": q["pergunta"], "opcoes": q.get("opcoes") or [],
+                    "recomendacao": q.get("recomendacao", ""), "resposta": a["resposta"] if a else None,
+                    "espera_s": wait})
+    return out
+
+
 def run_executor(message: str, workdir: Path, model: str, title: str, session: str | None,
                  timeout: int, raw_log: Path, on_start: Callable[[int], None] | None = None,
-                 agent: str = "delegado", stall_s: int = 0) -> dict:
+                 agent: str = "delegado", stall_s: int = 0, conv: Path | None = None,
+                 on_question: Callable[[dict | None], None] | None = None) -> dict:
     # --standalone: servidor privado na pasta de trabalho. Sem ele, o `run` usa o serviço de fundo do
     # OpenCode, que ignora o cwd e trabalha na pasta do serviço (o executor escreveu no repo errado).
     cmd = [str(OPENCODE_CLI), "run", "--standalone", "--agent", agent, "-m", model,
@@ -401,6 +518,8 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
         # PWD=workdir: o opencode (Bun) usa a variável PWD, se existir, como pasta do projeto, antes do
         # cwd real. Herdada do Git Bash ou de quem subiu o MCP, ela apontava para outra pasta (o LLMs).
         env = dict(os.environ, PWD=str(workdir))
+        if conv is not None:
+            env.update(conversa_env(conv))
         proc = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         if on_start:
@@ -410,7 +529,20 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
             info["timeout"] = True
             proc.kill()
 
-        watchdog = threading.Timer(timeout, _kill)
+        waited = [0.0]  # modo conversa: segundos esperando o arquiteto, somados ao prazo do cão de guarda
+        if conv is None:
+            watchdog = threading.Timer(timeout, _kill)
+        else:
+            stop = threading.Event()
+
+            def _deadline_watch() -> None:
+                while not stop.wait(2):
+                    if time.monotonic() - t0 - waited[0] > timeout and proc.poll() is None:
+                        _kill()
+                        return
+
+            watchdog = threading.Thread(target=_deadline_watch, daemon=True)
+            watchdog.cancel = stop.set  # mesma interface do Timer no finally
         watchdog.start()
 
         def _stall_watch() -> None:  # vigia da trava: passo sem nenhum evento por mais de stall_s
@@ -422,6 +554,25 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
                     return
                 time.sleep(2)
 
+        def _conv_watch() -> None:  # modo conversa: pergunta pendente não é trava; avisa quem acompanha
+            seen: int | None = None
+            while proc.poll() is None:
+                q = conversa_pendente(conv)
+                if q is not None:
+                    last_event[0] = time.monotonic()  # o passo está esperando o arquiteto, não preso
+                    waited[0] += 2  # a espera não come o prazo do executor
+                    if q["n"] != seen:
+                        seen = q["n"]
+                        if on_question:
+                            on_question(q)
+                elif seen is not None:
+                    seen = None
+                    if on_question:
+                        on_question(None)
+                time.sleep(2)
+
+        if conv is not None:
+            threading.Thread(target=_conv_watch, daemon=True).start()
         if stall_s > 0:
             threading.Thread(target=_stall_watch, daemon=True).start()
         try:
@@ -544,6 +695,19 @@ def session_history(session: str) -> list[dict]:
     return rows
 
 
+def session_worktree(session: str) -> Path | None:
+    """Pasta do worktree onde a sessão nasceu: o campo worktree_path da métrica; nas linhas antigas (sem o
+    campo), o nome é refeito do stamp e do pid do log bruto (delegar-wt-{stamp}-{pid})."""
+    for row in session_history(session):
+        if row.get("worktree_path"):
+            return Path(row["worktree_path"])
+        logs = [p for p in (LOG_DIR / "delegar").glob(f"{row.get('when', '')}-*.jsonl")
+                if not p.stem.endswith("-destravar")]
+        if row.get("when") and len(logs) == 1:
+            return Path(tempfile.gettempdir()) / f"delegar-wt-{logs[0].stem}"
+    return None
+
+
 def resolve_scope(spec: str, session: str | None, force: bool) -> tuple[list[str], list[str]]:
     """Devolve (escopo, avisos). Recusa (DelegarError) a especificação sem escopo e a sessão que
     já gastou as voltas. Uma volta de correção sem seção Arquivos herda o escopo da sessão."""
@@ -605,14 +769,16 @@ def build_message(spec: str, verify: str | None, dirty_before: dict[str, str]) -
 
 
 def _unblock(info: dict, wt: Path, model: str, title: str, timeout: int, raw_log: Path, stall_s: int,
-             notify: Callable[[str, dict], None]) -> dict:
+             notify: Callable[[str, dict], None], agent: str = "delegado", conv: Path | None = None,
+             on_question: Callable[[dict | None], None] | None = None) -> dict:
     """Retoma a sessão travada com UNBLOCK_MSG e soma a volta em `info` (textos, passos, tokens, tempo).
     Devolve o resumo da volta: status relatado, se travou de novo e o log bruto."""
     notify("destravando", {"trava": info["stall"]})
     log2 = raw_log.with_name(raw_log.stem + "-destravar.jsonl")
-    msg = UNBLOCK_MSG.format(s=stall_s)
+    msg = (UNBLOCK_MSG_CONVERSA if conv is not None else UNBLOCK_MSG).format(s=stall_s)
     i2 = run_executor(msg, wt, model, title + "-destravar", info["session"], timeout, log2,
-                      on_start=lambda pid: notify("destravando", {"pid": pid}), stall_s=stall_s)
+                      on_start=lambda pid: notify("destravando", {"pid": pid}), stall_s=stall_s,
+                      agent=agent, conv=conv, on_question=on_question)
     info["texts"] += i2["texts"]
     info["steps"] += i2["steps"]
     info["tokens"] = Counter(info["tokens"]) + Counter(i2["tokens"])
@@ -628,12 +794,26 @@ def _unblock(info: dict, wt: Path, model: str, title: str, timeout: int, raw_log
 def delegate(spec: str, workdir: str | Path = HOME_REPO, verify: str | None = None,
              session: str | None = None, model: str = DEFAULT_MODEL, title: str = "delegar",
              timeout: int = 1800, on_state: Callable[[str, dict], None] | None = None,
-             force: bool = False, lock_tests: bool = False, stall_s: int = STALL_S) -> dict:
+             force: bool = False, lock_tests: bool = False, stall_s: int = STALL_S,
+             conversa: str | None = None) -> dict:
     """Executa uma delegação inteira num git worktree isolado e devolve o resultado estruturado.
-    on_state(estado, dados) é chamado em 'fila', 'executando', 'destravando' e 'verificando' (usado pelo MCP).
-    stall_s: segundos de um passo sem nenhuma ação até o destravamento (0 desliga; ver STALL_S)."""
+    on_state(estado, dados) é chamado em 'fila', 'executando', 'pergunta', 'destravando' e 'verificando'.
+    stall_s: segundos de um passo sem nenhuma ação até o destravamento (0 desliga; ver STALL_S).
+    conversa: id do modo conversa (o executor pode perguntar; ver CONV_DIR). None = modo de sempre."""
     scope, warnings = resolve_scope(spec, session, force)
+    if conversa and any(conversa_dir(conversa).glob("pergunta-*.json")):  # o limite e a métrica contam a pasta toda
+        raise DelegarError(f"a conversa {conversa} já foi usada: use um id novo para cada execução")
     root = preflight(workdir)
+    conv: Path | None = None
+    agent = "delegado"
+    on_question = None
+    if conversa:
+        conv = conversa_dir(conversa)
+        conv.mkdir(parents=True, exist_ok=True)
+        (conv / "fim").unlink(missing_ok=True)
+        agent = CONV_AGENT
+        on_question = lambda q: (notify("pergunta", {"pergunta": q}) if q  # noqa: E731
+                                 else notify("executando", {"pergunta": None}))
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     (LOG_DIR / "delegar").mkdir(parents=True, exist_ok=True)
@@ -653,17 +833,28 @@ def delegate(spec: str, workdir: str | Path = HOME_REPO, verify: str | None = No
         if before:
             warnings.append(f"a pasta já tinha {len(before)} arquivo(s) sujo(s) antes do executor "
                             "(listados para ele na especificação)")
-        wt = _create_worktree(root, stamp)
+        prev = session_worktree(session) if session else None
+        if prev is not None and prev.exists():
+            wt = prev.resolve()  # worktree preservado da volta anterior: segue nele
+        else:
+            wt = _create_worktree(root, stamp, prev)
+        worktree_path = str(wt)
         try:
             _sync_dirty_to_worktree(root, wt, before)
             lf_before = _capture_lf_files(wt)
             wt_before = snapshot(wt)
             notify("executando", {})
-            info = run_executor(message, wt, model, title, session, timeout, raw_log,
-                                on_start=lambda pid: notify("executando", {"pid": pid}), stall_s=stall_s)
-            if info.get("stall") and info.get("session") and not info["timeout"]:
-                info["unblock"] = _unblock(info, wt, model, title, max(60, timeout - int(info["seconds"])),
-                                           raw_log, stall_s, notify)
+            try:
+                info = run_executor(message, wt, model, title, session, timeout, raw_log,
+                                    on_start=lambda pid: notify("executando", {"pid": pid}), stall_s=stall_s,
+                                    agent=agent, conv=conv, on_question=on_question)
+                if info.get("stall") and info.get("session") and not info["timeout"]:
+                    info["unblock"] = _unblock(info, wt, model, title, max(60, timeout - int(info["seconds"])),
+                                               raw_log, stall_s, notify, agent, conv, on_question)
+            finally:
+                if conv is not None:  # executor morto no meio da espera deixa o "pendente" para trás
+                    (conv / "pendente").unlink(missing_ok=True)
+                    (conv / "fim").write_text(stamp, encoding="utf-8")
 
             wt_after_raw = snapshot(wt)
             files_raw = changed_files(wt_before, wt_after_raw)
@@ -731,12 +922,21 @@ def delegate(spec: str, workdir: str | Path = HOME_REPO, verify: str | None = No
         "eol_normalized": eol_normalized, "test_audit": test_audit,
         "tests_locked_failed": tests_locked_failed,
         "apply_conflicts": apply_conflicts, "worktree_preserved": worktree_preserved,
+        "worktree_path": worktree_path,
         "stall": info.get("stall"), "unblock": info.get("unblock"),
     }
+    keep = ["when", "workdir", "session", "model", "retry", "status", "seconds", "steps",
+            "tokens", "tools", "files", "spec_chars", "verify_exit", "scope", "out_of_scope",
+            "stall", "unblock"]
+    if conv is not None:
+        perguntas = conversa_resumo(conv)
+        espera = round(sum(p["espera_s"] or 0 for p in perguntas), 1)
+        result["conversa"] = {"id": conversa, "perguntas": perguntas, "espera_s": espera,
+                              "resposta_chars": sum(len(p["resposta"] or "") for p in perguntas)}
+        # seconds inclui a espera pelo arquiteto; executor_s é o comparável com o modo de sempre
+        result["executor_s"] = round(result["seconds"] - espera, 1)
+        keep += ["conversa", "executor_s"]
     with (LOG_DIR / "delegar.jsonl").open("a", encoding="utf-8") as m:
-        keep = ("when", "workdir", "session", "model", "retry", "status", "seconds", "steps",
-                "tokens", "tools", "files", "spec_chars", "verify_exit", "scope", "out_of_scope",
-                "stall", "unblock")
         m.write(json.dumps({k: result[k] for k in keep}, ensure_ascii=False) + "\n")
     return result
 
@@ -833,19 +1033,54 @@ def format_report(r: dict) -> str:
             lines += [f"   testes pré-executor: {verdict} (exit {bv['exit']} em {bv['seconds']} s)"]
             if bv["exit"] != 0:
                 lines += ["   " + x for x in bv["tail"][-15:]]
+    if r.get("conversa"):
+        c = r["conversa"]
+        lines += ["", f"-- CONVERSA {c['id']}: {len(c['perguntas'])} pergunta(s), {c['espera_s']} s esperando o "
+                      f"arquiteto, executor {r.get('executor_s')} s"]
+        for p in c["perguntas"]:
+            lines.append(f"   P{p['n']}: {p['pergunta']}")
+            lines.append(f"   R{p['n']}: {p['resposta'] if p['resposta'] is not None else '(sem resposta)'}")
     lines += ["", "-- relatório do executor", r["executor_report"] or "(o executor não devolveu texto)",
               "", f"log bruto: {r['raw_log']}"]
     return "\n".join(lines)
 
 
+def esperar_pergunta(conv_id: str, timeout: int) -> int:
+    """Para o arquiteto na linha de comando: rode em segundo plano junto da delegação; o processo sai (e o
+    aviso de término chega) quando surge uma pergunta (10) ou quando a execução acaba (0). 3 = tempo esgotado."""
+    try:
+        conv = conversa_dir(conv_id)
+    except DelegarError as e:
+        print(f"ERRO: {e}")
+        return 2
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        q = conversa_pendente(conv)
+        if q is not None:
+            print(format_pergunta(q, conv_id))
+            print(f"\nResponda com: delegar.py --responder {conv_id} <arquivo>  (e rode --esperar {conv_id} de novo)")
+            return 10
+        fim = conv / "fim"
+        # fim velho de uma execução anterior: a nova o apaga ao começar; dá 20 s de folga para ela começar
+        if fim.exists() and (fim.stat().st_mtime >= t0 - 5 or time.time() - t0 > 20):
+            print(f"a execução da conversa {conv_id} terminou; o relatório sai na saída da delegação.")
+            return 0
+        time.sleep(2)
+    print(f"tempo esgotado ({timeout} s) sem pergunta nem fim.")
+    return 3
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("spec", help="arquivo com a especificação, ou - para ler do stdin")
+    ap.add_argument("spec", nargs="?",
+                    help="arquivo com a especificação (ou com a resposta, em --responder), ou - para ler do stdin")
     ap.add_argument("--verify", help="comando que prova que está pronto (rodado depois do executor)")
     ap.add_argument("--session", help="ID de sessão do OpenCode para uma volta de correção")
     ap.add_argument("--workdir", default=str(HOME_REPO), help="repositório onde o executor trabalha")
-    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--model", default=DEFAULT_MODEL, type=resolve_model,
+                    help="preset (llama-local/<id>) ou apelido: " + ", ".join(MODEL_ALIASES)
+                    + "; sufixo #esforço opcional (ex.: abl#low)")
     ap.add_argument("--title", default="delegar")
     ap.add_argument("--timeout", type=int, default=1800, help="segundos (padrão 1800)")
     ap.add_argument("--forcar", action="store_true",
@@ -856,9 +1091,26 @@ def main() -> int:
                     help="modo leitura: o arquivo é uma pergunta; não exige git nem --verify, nada é editado")
     ap.add_argument("--trava", type=int, default=STALL_S,
                     help=f"segundos de um passo sem ação até o destravamento (padrão {STALL_S}; 0 desliga)")
+    ap.add_argument("--conversa", metavar="ID",
+                    help="modo conversa: o executor pode perguntar no meio da tarefa (acompanhe com --esperar ID)")
+    ap.add_argument("--esperar", metavar="ID",
+                    help="espera a conversa ID ter uma pergunta (imprime e sai com 10) ou a execução acabar (sai com 0)")
+    ap.add_argument("--responder", metavar="ID",
+                    help="entrega a resposta (o arquivo posicional, ou - para stdin) à pergunta pendente da conversa ID")
     args = ap.parse_args()
 
+    if args.esperar:
+        return esperar_pergunta(args.esperar, args.timeout)
+    if args.spec is None:
+        ap.error("falta o arquivo da especificação")
     spec = sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text(encoding="utf-8")
+    if args.responder:
+        try:
+            out = conversa_responder(conversa_dir(args.responder), spec)
+        except DelegarError as e:
+            out = f"ERRO: {e}"
+        print(out)
+        return 2 if out.startswith("ERRO") else 0
     on_wait = lambda s, _: s == "fila" and print("outra delegação está usando a GPU; na fila...")  # noqa: E731
     if args.consulta:
         if args.verify:
@@ -874,10 +1126,16 @@ def main() -> int:
         if r["status"] == "TIMEOUT" or r["opencode_exit"] not in (0, None):
             return 3
         return 0 if r["status"] == "OK" else 1
+    def on_state(s: str, d: dict) -> None:
+        if s == "fila":
+            print("outra delegação está usando a GPU; na fila...", flush=True)
+        elif s == "pergunta" and d.get("pergunta"):
+            print(format_pergunta(d["pergunta"], args.conversa), flush=True)
+
     try:
         r = delegate(spec, args.workdir, args.verify, args.session, args.model, args.title, args.timeout,
-                     on_state=lambda s, _: s == "fila" and print("outra delegação está usando a GPU; na fila..."),
-                     force=args.forcar, lock_tests=args.travar_testes, stall_s=args.trava)
+                     on_state=on_state, force=args.forcar, lock_tests=args.travar_testes, stall_s=args.trava,
+                     conversa=args.conversa)
     except DelegarError as e:
         print(f"ERRO: {e}")
         return 2

@@ -18,6 +18,7 @@ Pastas (LLM_HOME, padrão C:\\Users\\<você>\\llm):
 """
 
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -30,9 +31,21 @@ LLM_HOME = Path(os.environ.get("LLM_HOME", Path.home() / "llm"))
 MODELS_DIR = LLM_HOME / "models"
 LOG_FILE = PROJECT_ROOT / "logs" / "llama-server.log"
 
-# Modelo oficial do projeto: Qwen 3.8 27B desde 25/11/2026 (o Gemma saiu do disco). Antes: gemma4-12b-heretic
-# (19/11) e gemma4-12b (27/10). A bateria evals/prompt_traps.py ainda não rodou com o Qwen.
-OFFICIAL_MODEL = "qwen3.8-27b"
+# Modelo oficial do projeto: Qwen 4 35B-A3B desde 05/12/2026 (o Qwen 3.8 27B e o Cyber-Tiel saíram do disco).
+# Antes: qwen3.8-27b (25/11), gemma4-12b-heretic (19/11) e gemma4-12b (27/10). Bateria evals/prompt_traps.py
+# com o Qwen 4: 27/27 em 04/12 (logs/prompt_traps-qwen4-20261204.log).
+OFFICIAL_MODEL = "qwen4-35b-a3b"
+
+# Argumentos padrão por modelo (pasta em MODELS_DIR), para os que não cabem inteiros nos 16 GiB. Valem quando
+# AGENT_EXTRA_ARGS está vazio. Qwen 4 (30,6 GiB): os experts de blk.18..39 vão para a CPU, como no preset de 128K do
+# models.ini; --no-mmap porque, com mmap, os experts na CPU viram CPU_Mapped e a RAM pagina (visto em 04/12).
+_QWEN4_ARGS = ["-ot", r"blk\.(1[8-9]|2[0-9]|3[0-9])\.ffn_.*_exps\.=CPU", "--no-mmap"]
+MODEL_ARGS = {
+    # O abliterated é este mesmo base + LoRA (no agente: AGENT_EXTRA_ARGS com o -ot acima e
+    # --lora models/qwen4-35b-a3b/abliteration-lora-mrfakename.gguf).
+    "qwen4-35b-a3b": _QWEN4_ARGS,
+    "inkling2-mini-unbound-v3.1": ["-ot", r"blk\.(0|1|2|3|4|5|20|21|22|23)\.ffn_.*_exps\.=CPU", "--no-mmap"],
+}
 
 # Backend do llama.cpp: "vulkan" (oficial, decidido em 05/11/2026) ou "rocm". Trocar com AGENT_BACKEND.
 # Na bateria do agente o Vulkan fez 27/27 em 210 s de média contra 233 s do ROCm: o gemma4 pensa
@@ -53,8 +66,13 @@ BASE_URL = f"http://{HOST}:{PORT}"
 
 
 def _is_weights(p: Path) -> bool:
-    # mmproj-* são projetores de visão e *LoRA* são adaptadores: nenhum dos dois é um modelo sozinho.
-    return not p.name.startswith("mmproj") and "lora" not in p.name.lower()
+    # mmproj-* são projetores de visão, *LoRA* são adaptadores e mtp-* são cabeças de rascunho (MTP):
+    # nenhum deles é um modelo sozinho. Num GGUF dividido (-0000N-of-0000M) só a parte 1 abre o modelo.
+    n = p.name.lower()
+    if n.startswith(("mmproj", "mtp-")) or "lora" in n:
+        return False
+    split = re.search(r"-(\d{5})-of-\d{5}\.gguf$", n)
+    return split is None or split.group(1) == "00001"
 
 
 def _model_files() -> dict[str, Path]:
@@ -93,9 +111,10 @@ def _server_command(model: str) -> tuple[list[str], dict]:
         "--no-webui",
         "--offline",         # nunca baixa nada: tudo o que o servidor usa já está no disco
     ]
-    # Flags extras para modelos que não cabem inteiros na VRAM, ex.: AGENT_EXTRA_ARGS="--n-cpu-moe 16"
-    # (Tiel/Cyber-Tiel 35B-A3B: os experts das 16 primeiras camadas ficam na RAM).
-    argv += shlex.split(os.environ.get("AGENT_EXTRA_ARGS", ""))
+    # Flags extras para modelos que não cabem inteiros na VRAM, ex.: AGENT_EXTRA_ARGS="--n-cpu-moe 16".
+    # Sem a variável, valem os argumentos padrão do modelo (MODEL_ARGS).
+    extra = os.environ.get("AGENT_EXTRA_ARGS", "")
+    argv += shlex.split(extra) if extra else MODEL_ARGS.get(model, [])
     env = dict(os.environ)
     if BACKEND == "rocm":
         env["PATH"] = f"{HIP_BIN};{env.get('PATH', '')}"
