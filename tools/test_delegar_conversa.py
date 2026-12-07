@@ -12,6 +12,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+# Isola os testes: nada vai para logs/ do repositório nem chama a CLI do OpenCode (antes de importar o delegar).
+os.environ.setdefault("DELEGAR_LOG_DIR", tempfile.mkdtemp(prefix="delegar-test-"))
+os.environ.setdefault("DELEGAR_SEM_EXPORT", "1")
+
 import tools.delegar as delegar
 
 

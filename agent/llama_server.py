@@ -31,20 +31,19 @@ LLM_HOME = Path(os.environ.get("LLM_HOME", Path.home() / "llm"))
 MODELS_DIR = LLM_HOME / "models"
 LOG_FILE = PROJECT_ROOT / "logs" / "llama-server.log"
 
-# Modelo oficial do projeto: Qwen 4 35B-A3B desde 05/12/2026 (o Qwen 3.8 27B e o Cyber-Tiel saíram do disco).
-# Antes: qwen3.8-27b (25/11), gemma4-12b-heretic (19/11) e gemma4-12b (27/10). Bateria evals/prompt_traps.py
-# com o Qwen 4: 27/27 em 04/12 (logs/prompt_traps-qwen4-20261204.log).
-OFFICIAL_MODEL = "qwen4-35b-a3b"
+# Modelo oficial do agente: Inkling 2 Mini Unbound v3.1 desde 07/12/2026, o único GGUF no disco (o Qwen 4 passou
+# ao Radiance, que o agente não sobe; ver STATUS.md). Antes: qwen4-35b-a3b (05/12, 27/27 na prompt_traps),
+# qwen3.8-27b (25/11), gemma4-12b-heretic (19/11) e gemma4-12b (27/10).
+OFFICIAL_MODEL = "inkling2-mini-unbound-v3.1"
 
 # Argumentos padrão por modelo (pasta em MODELS_DIR), para os que não cabem inteiros nos 16 GiB. Valem quando
-# AGENT_EXTRA_ARGS está vazio. Qwen 4 (30,6 GiB): os experts de blk.18..39 vão para a CPU, como no preset de 128K do
-# models.ini; --no-mmap porque, com mmap, os experts na CPU viram CPU_Mapped e a RAM pagina (visto em 04/12).
-_QWEN4_ARGS = ["-ot", r"blk\.(1[8-9]|2[0-9]|3[0-9])\.ffn_.*_exps\.=CPU", "--no-mmap"]
+# AGENT_EXTRA_ARGS está vazio. Inkling: os mesmos do preset do models.ini (experts de 10 camadas externas na CPU,
+# ub512, esforço medium, sampler oficial); "-lm none" (o --no-mmap saiu no b13001) porque, com mmap, os experts na
+# CPU viram CPU_Mapped e a RAM pagina (visto em 04/12 com o Qwen 4).
 MODEL_ARGS = {
-    # O abliterated é este mesmo base + LoRA (no agente: AGENT_EXTRA_ARGS com o -ot acima e
-    # --lora models/qwen4-35b-a3b/abliteration-lora-mrfakename.gguf).
-    "qwen4-35b-a3b": _QWEN4_ARGS,
-    "inkling2-mini-unbound-v3.1": ["-ot", r"blk\.(0|1|2|3|4|5|20|21|22|23)\.ffn_.*_exps\.=CPU", "--no-mmap"],
+    "inkling2-mini-unbound-v3.1": ["-ot", r"blk\.(0|1|2|3|4|5|20|21|22|23)\.ffn_.*_exps\.=CPU", "-lm", "none",
+                                   "-ub", "512", "-ctk", "q8_0", "-ctv", "q8_0", "--reasoning-effort", "medium",
+                                   "--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0.0"],
 }
 
 # Backend do llama.cpp: "vulkan" (oficial, decidido em 05/11/2026) ou "rocm". Trocar com AGENT_BACKEND.

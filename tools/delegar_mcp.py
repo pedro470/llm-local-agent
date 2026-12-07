@@ -6,10 +6,11 @@ pasta (repositório git) e um comando de verificação; recebe de volta o relat�
 
 Ferramentas
   delegar(...)          dispara a tarefa e devolve um job_id na hora (a execução leva minutos)
-  status(job_id, ...)   estado do job; quando termina, o relatório (pode esperar até 4 min por chamada);
+  status(job_id, ...)   estado do job; quando termina, o relatório (máx. 120 s por chamada, DELEGAR_MAX_WAIT);
                         no modo conversa, volta na hora com a pergunta do executor
   responder(job_id, ..) responde a pergunta pendente (modo conversa); o executor segue no mesmo ponto
   cancelar(job_id)      mata o executor
+  diagnostico(alvo)     passo a passo de uma execução (contexto, leituras, compactação) + linha do tempo do job
   modelos()             modelos do roteador local e qual está carregado na VRAM
   antigravity(...)      manda um prompt a um agente do Antigravity (Gemini) — o caminho cruzado
   antigravity_conversa  metadados de uma conversa do Antigravity
@@ -21,6 +22,12 @@ Variáveis de ambiente
   DELEGAR_SEM_ANTIGRAVITY=1   esconde as ferramentas do Antigravity (use no registro DENTRO do
                               Antigravity, para ele não chamar a si mesmo em laço)
   DELEGAR_ROOTS               raízes permitidas como pasta de trabalho (padrão: a pasta do usuário)
+  DELEGAR_MAX_WAIT            teto de espera por chamada de status (padrão 120 s)
+  DELEGAR_OPENCODE_LOG        nível dos logs do OpenCode por execução (padrão info)
+
+Depuração: cada chamada MCP (argumentos, resposta, duração, erro) vai para logs/delegar/mcp-calls.jsonl;
+cada execução deixa, em logs/delegar/, o stream JSON (.jsonl), os logs do OpenCode (.opencode.log) e a
+sessão inteira exportada, com raciocínio (.sessao.json).
 """
 
 from __future__ import annotations
@@ -64,22 +71,120 @@ def _tap_rpc(tool_name: str, params: dict, result_text: str, status_str: str = "
     return result_text
 
 JOBS = core.LOG_DIR / "delegar" / "jobs"
-MAX_WAIT = 240  # segundos por chamada de status; fica abaixo do timeout de ferramenta dos clientes
+CALLS = core.LOG_DIR / "delegar" / "mcp-calls.jsonl"
+
+
+def _log_call(entry: dict) -> None:
+    """Uma linha por evento de chamada MCP (início e fim). Nunca derruba a ferramenta."""
+    try:
+        CALLS.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "epoch": round(time.time(), 3),
+                 "pid": os.getpid(), "ppid": os.getppid(), **entry}
+        with CALLS.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+    except OSError:
+        pass
+
+
+def _traced(fn):
+    """Registra cada chamada em logs/delegar/mcp-calls.jsonl: argumentos e resposta completos, duração e erro.
+    O início vai numa linha própria: em 06/12 um status ficou 310 s sem resposta, e só o par início/fim mostra
+    se o servidor recebeu a chamada, quando, e se ela terminou (ver CALLS no diagnóstico)."""
+    import functools
+    import inspect
+    import traceback
+
+    def _start(args: tuple, kwargs: dict) -> tuple[str, float]:
+        call = uuid.uuid4().hex[:8]
+        bound = inspect.signature(fn).bind_partial(*args, **kwargs).arguments
+        _log_call({"event": "inicio", "call": call, "tool": fn.__name__, "args": dict(bound)})
+        return call, time.monotonic()
+
+    def _end(call: str, t0: float, out=None, err: BaseException | None = None) -> None:
+        e = {"event": "fim", "call": call, "tool": fn.__name__, "elapsed_s": round(time.monotonic() - t0, 2)}
+        if err is None:
+            e["result"] = out
+        else:
+            e["error"] = "".join(traceback.format_exception(err))
+        _log_call(e)
+
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            call, t0 = _start(args, kwargs)
+            try:
+                out = await fn(*args, **kwargs)
+            except BaseException as err:
+                _end(call, t0, err=err)
+                raise
+            _end(call, t0, out)
+            return out
+    else:
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            call, t0 = _start(args, kwargs)
+            try:
+                out = fn(*args, **kwargs)
+            except BaseException as err:
+                _end(call, t0, err=err)
+                raise
+            _end(call, t0, out)
+            return out
+    return wrapper
+# O Antigravity corta chamadas MCP em 180 s (06/12: status com 240 s morreu em 3m0s); 120 s voltou em ~2m01s.
+# DELEGAR_MAX_WAIT muda o teto para um cliente com outro limite.
+MAX_WAIT = int(os.environ.get("DELEGAR_MAX_WAIT", "120"))
+RECOMMENDED_WAIT = min(90, MAX_WAIT)  # aguardar recomendado por chamada de status
 ANTIGRAVITY = os.environ.get("DELEGAR_SEM_ANTIGRAVITY") != "1"
 AG_DIR = Path.home() / ".gemini" / "antigravity"
 AG_AGENTAPI = AG_DIR / "bin" / "agentapi.bat"
 
+# 06/12: estas instruções são tudo o que um cliente MCP (Antigravity, Codex) lê sobre o método; a skill
+# ~/.claude/skills/delegar só chega ao Claude Code. Por isso o molde da especificação está aqui também.
+# Evidência: logs/delegar-uso-real-20261206/RESULTADO.md.
 mcp = MCPServer("delegar", instructions=(
-    "Delegação de tarefas de código a um modelo local (harness v4: git worktree isolado, guarda de EOL e "
-    "auditoria de testes originais). Modelos (parâmetro modelo, apelido ou llama-local/<preset>): 'normal' "
-    "(padrão, Qwen 4 35B-A3B, 128K), 'normal-256k', 'abl' (Qwen 4 abliterated, 128K), 'abl-256k' e 'inkling' "
-    "(Inkling 2 Mini, 128K, mais lento). Sufixo #esforço opcional no Qwen 4: off/low/high/xhigh (ex.: 'abl#low'). "
-    "Use 256K só quando o contexto passar de 128K (mais experts na CPU, prefill mais lento). "
-    "Use para trabalho MECÂNICO e VERIFICÁVEL: o executor não vê a sua conversa, então a especificação "
-    "precisa ser autossuficiente (arquivos a ler, seção '## Arquivos' com '- criar:'/'- alterar:', contrato "
-    "exato e critério de pronto). Sempre passe um comando de verificação. Fluxo: delegar -> "
-    "status(job_id, aguardar_segundos=240) até terminar -> revise o diff com git -> aprove, ou corrija com "
-    "delegar(..., sessao=<sessão do relatório>). Depois de 2 voltas de correção sem acerto, escreva você mesmo."
+    "Delegação de tarefas de código a um modelo local (git worktree isolado, guarda de EOL, auditoria de testes "
+    "originais). Modelos (parâmetro modelo, apelido, radiance/<id> ou llama-local/<preset>): 'qwen' (padrão, Qwen 4 "
+    "35B-A3B oficial com MTP no Radiance, 128K, ~80 t/s). No router do llama.cpp: 'abl' ou 'inkling' (Inkling 2 "
+    "Mini abliterated, 128K, mais lento). O roteador troca (porta 8090) liga o servidor certo sozinho; a troca leva ~30 s. Sufixo #esforço opcional no Qwen 4: "
+    "off/low/high/xhigh (ex.: 'qwen#low').\n\n"
+    "O EXECUTOR: capaz (lê, usa grep, roda testes e edita sozinho), mas não vê a sua conversa e cumpre a "
+    "especificação ao pé da letra: todo número ou condição que você escrever vira regra dura. Ele tem 40 passos. "
+    "Ele planeja antes de editar e o raciocínio de cada passo fica no contexto.\n\n"
+    "QUANDO DELEGAR: o 'como' já está decidido, existe um comando que prova o resultado em segundos e a "
+    "especificação sai menor que o código. Se você se pegar ditando código, escreva você.\n\n"
+    "ESCOPO E CONTEXTO: uma tarefa por delegação, com 1 a 3 arquivos para alterar (máx. 4; o script avisa acima "
+    "disso). Em 06/12, as tarefas de 2 e 3 arquivos fecharam com 48K a 53K de contexto; as de 5 e 8 esgotaram os 40 "
+    "passos sem editar. Some o tamanho do que ele vai precisar ler: se passar de ~50K tokens (~175 mil caracteres), "
+    "fatie. Perto de 111K o OpenCode compacta a conversa e o executor perde o fio. O 256K adia a compactação, mas "
+    "não aumenta os passos e deixa o prefill mais lento: use só quando uma tarefa pequena precisa de leitura grande. "
+    "Nomeie os símbolos (funções, rotas, ids) que importam; ele acha as linhas com grep.\n\n"
+    "ANTES DE ESCREVER: (1) rode a verificação no estado atual e anote quantos passam e quais falham; (2) confira "
+    "cada regra da especificação contra os testes existentes; (3) confirme que cada teste novo que você pede é "
+    "observável no harness (ex.: não peça para testar um laço que o harness não executa).\n\n"
+    "MOLDE DA ESPECIFICAÇÃO (apague a seção que não se aplica):\n"
+    "# Tarefa: <uma linha>\n"
+    "## Por quê — o problema e o resultado que o usuário quer (é o que o executor usa quando o texto não cobre um caso)\n"
+    "## Arquivos — '- alterar: <caminho> (<o que muda>)', '- criar: <caminho>', '- não tocar: <...>' (obrigatória: "
+    "o script tira daqui o escopo)\n"
+    "## Comportamento — comportamento observável e contrato público (assinaturas, formatos, erros). Número só quando "
+    "é requisito; palpite vira 'ponto de partida, ajuste se um teste exigir'.\n"
+    "## Restrições conhecidas — testes que limitam a solução, invariantes, armadilhas\n"
+    "## Se houver conflito — qual vence (ex.: 'testes existentes > números desta especificação')\n"
+    "## Decida você — o que fica a critério dele\n"
+    "## Pronto quando — o comando de verificação, o estado de partida ('hoje: 11 passam, 2 falham: X e Y') e os "
+    "testes novos\n\n"
+    "Sempre passe 'verificacao' (.venv/Scripts/python.exe relativo é resolvido a partir do repositório, porque o "
+    "worktree não tem o .venv). Para o executor poder te perguntar no meio do trabalho em vez de parar, use "
+    "conversa=True e responda com responder.\n\n"
+    f"ESPERA: depois de delegar, chame status(job_id, aguardar_segundos={RECOMMENDED_WAIT}) (máx. {MAX_WAIT} s "
+    "por chamada, abaixo do corte de 3 min de alguns clientes). Se o seu cliente tiver timer ou agendamento, "
+    "você pode usá-lo em vez de chamar status em série. No modo conversa, o status volta na hora com a pergunta.\n\n"
+    "DEPOIS: leia o relatório e o diff (git diff). Um OK com '(VERIFICAÇÃO NÃO RODOU)' ou '(VERIFICAÇÃO FALHOU)' "
+    "não está pronto. BLOQUEADO é o caminho barato: a pergunta está em NOTAS; responda com uma regra curta numa "
+    "volta delegar(..., sessao=<sessão do relatório>), em vez de assumir a tarefa. Para corrigir, mande só o erro "
+    "na mesma sessão. Depois de 2 voltas de correção sem acerto, escreva você. Para depurar uma delegação, veja "
+    "a ferramenta diagnostico."
 ))
 
 
@@ -115,6 +220,9 @@ def _load(job_id: str) -> dict | None:
 def _run_job(job: dict) -> None:
     def on_state(state: str, data: dict) -> None:
         job.update(state=state, updated=time.time(), **data)
+        # linha do tempo do job: o estado atual sobrescreve o anterior, a lista guarda a sequência
+        job.setdefault("events", []).append({"t": round(time.time(), 1), "state": state,
+                                             **{k: v for k, v in data.items() if k != "pergunta"}})
         _save(job)
 
     try:
@@ -154,16 +262,19 @@ def _describe(job: dict) -> str:
            "destravando": "o executor travou num passo sem ação; a sessão foi retomada pedindo a dúvida "
                           "em forma de pergunta (se vier BLOQUEADO, responda e delegue com a mesma sessão).",
            "verificando": "o executor terminou; rodando o comando de verificação."}.get(job["state"], "")
-    return f"{head}\n{tip}\nChame status de novo com aguardar_segundos para esperar sem gastar turnos."
+    return (f"{head}\n{tip}\nChame status de novo com aguardar_segundos={RECOMMENDED_WAIT} (máx. {MAX_WAIT} s), "
+            "ou use o timer do seu cliente, se ele tiver.")
 
 
 # ---------------------------------------------------------------- ferramentas de delegação
 
 @mcp.tool()
+@_traced
 def delegar(
     especificacao: Annotated[str, Field(description=(
-        "Especificação autossuficiente: contexto curto, arquivos a LER, arquivos a criar/alterar e a NÃO "
-        "tocar, contrato exato (assinaturas, formatos, erros) e critério de pronto."))],
+        "Especificação no molde das instruções do servidor: Por quê, Arquivos (1 a 3 para alterar), "
+        "Comportamento, Restrições conhecidas, Se houver conflito, Decida você e Pronto quando (com o estado "
+        "de partida da verificação)."))],
     pasta: Annotated[str | None, Field(description=(
         "Caminho absoluto do repositório git onde o executor trabalha. Vazio = a pasta do projeto "
         "onde este servidor foi iniciado pelo cliente."))] = None,
@@ -173,8 +284,8 @@ def delegar(
     sessao: Annotated[str | None, Field(description=(
         "ID de sessão (ses_...) de um relatório anterior, para uma volta de correção com o contexto mantido."))] = None,
     modelo: Annotated[str | None, Field(description=(
-        "Apelido (" + ", ".join(core.MODEL_ALIASES) + ") ou llama-local/<id> (veja a ferramenta modelos); "
-        f"sufixo #esforço opcional (ex.: 'abl#low'). Padrão: {core.DEFAULT_MODEL}."))] = None,
+        "Apelido (" + ", ".join(core.MODEL_ALIASES) + "), radiance/<id> ou llama-local/<id> (veja a ferramenta "
+        f"modelos); sufixo #esforço opcional (ex.: 'qwen#low'). Padrão: {core.DEFAULT_MODEL}."))] = None,
     titulo: Annotated[str | None, Field(description="Título curto da sessão no OpenCode.")] = None,
     timeout_segundos: Annotated[int, Field(ge=60, le=7200, description="Limite da execução.")] = 1800,
     travar_testes: Annotated[bool, Field(description=(
@@ -198,11 +309,13 @@ def delegar(
     threading.Thread(target=_run_job, args=(job,), daemon=True, name=f"job-{job['id']}").start()
     out = (f"job_id: {job['id']}\nDisparado em {workdir} com {job['model']}"
            + (" (modo conversa: o status volta na hora se ele perguntar)" if conversa else "") + ". "
-           f"Acompanhe com status(job_id='{job['id']}', aguardar_segundos={MAX_WAIT}).")
+           f"Acompanhe com status(job_id='{job['id']}', aguardar_segundos={RECOMMENDED_WAIT}) (máx. {MAX_WAIT} s), "
+           "ou use o timer do seu cliente, se ele tiver.")
     return _tap_rpc("delegar", {"pasta": workdir, "modelo": job["model"], "titulo": job["title"], "spec": especificacao[:300]}, out)
 
 
 @mcp.tool()
+@_traced
 def consultar(
     pergunta: Annotated[str, Field(description=(
         "Pergunta fechada: o que responder, onde olhar (caminhos exatos, inclusive fora da pasta) e o "
@@ -211,7 +324,7 @@ def consultar(
         "Pasta de trabalho (não precisa ser git). Vazio = a pasta onde este servidor foi iniciado."))] = None,
     sessao: Annotated[str | None, Field(description="ID de sessão (ses_...) para uma pergunta de seguimento.")] = None,
     modelo: Annotated[str | None, Field(description=(
-        "Apelido (" + ", ".join(core.MODEL_ALIASES) + ") ou llama-local/<id>; sufixo #esforço opcional. "
+        "Apelido (" + ", ".join(core.MODEL_ALIASES) + "), radiance/<id> ou llama-local/<id>; sufixo #esforço opcional. "
         f"Padrão: {core.DEFAULT_MODEL}."))] = None,
     timeout_segundos: Annotated[int, Field(ge=60, le=1800, description="Limite da execução.")] = 900,
 ) -> str:
@@ -227,15 +340,17 @@ def consultar(
     _save(job)
     threading.Thread(target=_run_job, args=(job,), daemon=True, name=f"job-{job['id']}").start()
     out = (f"job_id: {job['id']}\nConsulta disparada em {workdir} com {job['model']}. "
-           f"Acompanhe com status(job_id='{job['id']}', aguardar_segundos={MAX_WAIT}).")
+           f"Acompanhe com status(job_id='{job['id']}', aguardar_segundos={RECOMMENDED_WAIT}) (máx. {MAX_WAIT} s), "
+           "ou use o timer do seu cliente, se ele tiver.")
     return _tap_rpc("consultar", {"pasta": workdir, "modelo": job["model"], "pergunta": pergunta[:300]}, out)
 
 
 @mcp.tool()
+@_traced
 async def status(
     job_id: Annotated[str, Field(description="O job_id devolvido por delegar.")],
     aguardar_segundos: Annotated[int, Field(ge=0, le=MAX_WAIT, description=(
-        f"Espera até o job terminar, no máximo isso (0 = responde já; máx. {MAX_WAIT})."))] = 0,
+        f"Espera até o job terminar, no máximo {MAX_WAIT} s (recomendado {RECOMMENDED_WAIT}; 0 = responde já)."))] = 0,
 ) -> str:
     """Estado de um job de delegação. Quando concluído, devolve o relatório completo para revisão."""
     deadline = time.monotonic() + aguardar_segundos
@@ -249,6 +364,7 @@ async def status(
 
 
 @mcp.tool()
+@_traced
 def responder(
     job_id: Annotated[str, Field(description="O job_id (modo conversa) com pergunta pendente.")],
     resposta: Annotated[str, Field(description=(
@@ -269,6 +385,7 @@ def responder(
 
 
 @mcp.tool()
+@_traced
 def cancelar(job_id: Annotated[str, Field(description="O job_id a cancelar.")]) -> str:
     """Mata o executor de um job em andamento (a árvore de processos do opencode)."""
     job = _load(job_id)
@@ -287,22 +404,96 @@ def cancelar(job_id: Annotated[str, Field(description="O job_id a cancelar.")]) 
 
 
 @mcp.tool()
-def modelos() -> str:
-    """Lista os modelos do roteador local (llama-server) e qual está carregado na VRAM agora.
-    Trocar de modelo leva de 10 a 30 s (um modelo por vez na GPU)."""
+@_traced
+def diagnostico(
+    alvo: Annotated[str, Field(description=(
+        "job_id de uma delegação ou consulta, ou um id de sessão do OpenCode (ses_...)."))],
+) -> str:
+    """Passo a passo de uma execução: contexto e saída por passo, raciocínio, cada leitura (inteira ou por
+    trecho), edições, compactações e como terminou, mais a linha do tempo do job e as chamadas MCP dele. Use
+    quando um relatório vier SEM RELATÓRIO, BLOQUEADO, TRAVOU ou FALHOU, antes de concluir a causa."""
+    parts: list[str] = []
+    target = alvo
+    job = None
+    if not alvo.startswith("ses_"):
+        try:
+            job = _load(alvo)
+        except ValueError:
+            job = None
+        if job is None:
+            return _tap_rpc("diagnostico", {"alvo": alvo}, f"ERRO: {alvo} não é job_id conhecido nem ses_...")
+        r = job.get("result") or {}
+        target = r.get("session_export") or r.get("session") or r.get("raw_log") or ""
+        t0 = job["created"]
+        parts.append(f"job {job['id']} · estado {job['state']} · modelo {job['model']}")
+        parts += [f"  +{e['t'] - t0:7.1f} s  {e['state']}" + (f" (pid {e['pid']})" if e.get("pid") else "")
+                  for e in job.get("events", [])]
+        calls = _calls_for(job["id"])
+        if calls:
+            parts += ["", "chamadas MCP deste job (início → fim):"] + calls
+        if not target:
+            parts.append("\n(o job ainda não tem sessão: chame de novo quando terminar)")
+            return _tap_rpc("diagnostico", {"alvo": alvo}, "\n".join(parts))
     try:
-        with urllib.request.urlopen(f"{core.ROUTER_URL}/v1/models", timeout=5) as r:
-            data = json.load(r)["data"]
-    except OSError as e:
-        return _tap_rpc("modelos", {}, f"ERRO: roteador fora do ar em {core.ROUTER_URL} ({e}).")
+        parts += ["", core.diagnose_target(target)]
+    except (core.DelegarError, OSError, ValueError) as e:
+        parts.append(f"\nERRO no passo a passo: {e}")
+    return _tap_rpc("diagnostico", {"alvo": alvo}, "\n".join(parts))
+
+
+def _calls_for(job_id: str, limit: int = 40) -> list[str]:
+    """Pares início/fim de mcp-calls.jsonl que citam o job. Um início sem fim é uma chamada que não voltou."""
+    if not CALLS.exists():
+        return []
+    starts: dict[str, dict] = {}
+    out: list[str] = []
+    for line in CALLS.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if e.get("event") == "inicio" and e.get("tool") != "diagnostico" \
+                and job_id in json.dumps(e.get("args"), ensure_ascii=False):
+            starts[e["call"]] = e
+        elif e.get("event") == "fim" and e.get("call") in starts:
+            s = starts.pop(e["call"])
+            out.append(f"  {s['ts']} {s['tool']}({_short_args(s['args'])}) → {e['elapsed_s']} s"
+                       + (" ERRO" if e.get("error") else ""))
+        elif e.get("event") == "fim" and e.get("tool") == "delegar" and job_id in str(e.get("result", "")):
+            out.append(f"  {e['ts']} delegar → {e['elapsed_s']} s")
+    out += [f"  {s['ts']} {s['tool']}({_short_args(s['args'])}) → SEM RESPOSTA (servidor caiu ou ainda esperando)"
+            for s in starts.values()]
+    return out[-limit:]
+
+
+def _short_args(args: dict) -> str:
+    return ", ".join(f"{k}={str(v)[:30]!s}" for k, v in (args or {}).items() if k != "especificacao")
+
+
+@mcp.tool()
+@_traced
+def modelos() -> str:
+    """Lista os modelos dos servidores locais: o Radiance (porta 8000, o padrão) e o router do llama.cpp (porta
+    8080). Os dois não cabem juntos na VRAM: o roteador troca (porta 8090) alterna. Mostra o estado de cada um."""
     lines = []
-    for m in data:
-        st = (m.get("status") or {}).get("value", "?")
-        full = f"llama-local/{m['id']}"
+
+    def add(full: str, st: str) -> None:
         alias = [a for a, v in core.MODEL_ALIASES.items() if v == full and "-" not in a] or \
                 [a for a, v in core.MODEL_ALIASES.items() if v == full]
         lines.append(f"{full}  [{st}]" + (f"  apelido: {alias[0]}" if alias else "")
                      + ("  (padrão)" if full == core.DEFAULT_MODEL else ""))
+
+    for prefix, url, state in (("radiance", core.RADIANCE_URL, lambda m: m.get("state", "?")),
+                               ("llama-local", core.ROUTER_URL,
+                                lambda m: (m.get("status") or {}).get("value", "?"))):
+        try:
+            with urllib.request.urlopen(f"{url}/v1/models", timeout=5) as r:
+                data = json.load(r)["data"]
+        except OSError as e:
+            lines.append(f"{prefix}: fora do ar em {url} ({type(e).__name__})")
+            continue
+        for m in data:
+            add(f"{prefix}/{m['id']}", state(m))
     return _tap_rpc("modelos", {}, "\n".join(lines))
 
 
@@ -421,6 +612,7 @@ async def _ag_wait(conversa: str, wait: int) -> str:
 
 if ANTIGRAVITY:
     @mcp.tool()
+    @_traced
     async def antigravity(
         prompt: Annotated[str, Field(description="O pedido ao agente do Antigravity (Gemini).")],
         modelo: Annotated[str, Field(description="flash_lite, flash, pro ou um model_id.")] = "flash",
@@ -452,6 +644,7 @@ if ANTIGRAVITY:
         return await _ag_wait(conversa, aguardar_segundos)
 
     @mcp.tool()
+    @_traced
     async def antigravity_conversa(
         conversa: Annotated[str, Field(description="ID da conversa.")],
         aguardar_segundos: Annotated[int, Field(ge=0, le=MAX_WAIT)] = 0,

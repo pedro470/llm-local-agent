@@ -36,6 +36,7 @@ import hashlib
 import json
 import msvcrt
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -50,36 +51,40 @@ from datetime import datetime
 from pathlib import Path
 
 HOME_REPO = Path(__file__).resolve().parent.parent
-LOG_DIR = HOME_REPO / "logs"
+# DELEGAR_LOG_DIR: os testes apontam para uma pasta temporária (até 06/12 gravavam ses_test no log real)
+LOG_DIR = Path(os.environ.get("DELEGAR_LOG_DIR") or HOME_REPO / "logs")
 DEFAULT_CLI = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/ai.opencode.desktop/resources/opencode-cli.exe"
 OPENCODE_CLI = Path(os.environ.get("OPENCODE_CLI", DEFAULT_CLI))
 ROUTER_URL = os.environ.get("DELEGAR_ROUTER_URL", "http://127.0.0.1:8080")
-# 05/12/2026: Qwen 3.8 27B e Cyber-Tiel saíram do disco. Ficam o Qwen 4 35B-A3B (normal e abliterated, 128K e
-# 256K) e o Inkling. Padrão: Qwen 4 normal 128K. LIGHT_MODEL e QWEN_MODEL ficam como aliases do padrão.
-DEFAULT_MODEL = "llama-local/qwen4-35b-128k"
+# 07/12/2026: o Qwen 4 roda no Radiance (Brilliance, porta 8000; container oficial IQ4R-V4 com MTP, sem
+# abliteração) e o Inkling (abliterated) no router do llama.cpp (porta 8080). Os dois não cabem juntos na VRAM:
+# o roteador troca (tools/troca.py, porta 8090) liga um e desliga o outro conforme o modelo pedido.
+RADIANCE_URL = os.environ.get("DELEGAR_RADIANCE_URL", "http://127.0.0.1:8000")
+TROCA_URL = os.environ.get("DELEGAR_TROCA_URL", "http://127.0.0.1:8090")
+DEFAULT_MODEL = "radiance/qwen4-35b"
 LIGHT_MODEL = DEFAULT_MODEL
 QWEN_MODEL = DEFAULT_MODEL
-# Apelidos aceitos pela CLI e pelo MCP (além do nome completo llama-local/<preset>). Sufixo #<esforço> passa adiante
-# (ex.: abl#low); o Qwen 4 aceita off/low/high/xhigh, e o padrão do opencode.json é high.
+# Apelidos aceitos pela CLI e pelo MCP (além do nome completo radiance/<id> ou llama-local/<preset>). Sufixo
+# #<esforço> passa adiante (ex.: qwen#low); o Qwen 4 aceita off/low/high/xhigh, e o padrão do opencode.json é high.
 MODEL_ALIASES = {
-    "normal": "llama-local/qwen4-35b-128k",
-    "normal-128k": "llama-local/qwen4-35b-128k",
-    "normal-256k": "llama-local/qwen4-35b-256k",
-    "abl": "llama-local/qwen4-35b-abl-128k",
-    "abl-128k": "llama-local/qwen4-35b-abl-128k",
-    "abl-256k": "llama-local/qwen4-35b-abl-256k",
+    "qwen": "radiance/qwen4-35b",
+    "radiance": "radiance/qwen4-35b",
+    # O único abliterated que sobrou é o Inkling, no router do llama.cpp:
+    "abl": "llama-local/inkling2-mini-unbound-v31",
     "inkling": "llama-local/inkling2-mini-unbound-v31",
 }
+PROVIDERS = ("radiance/", "llama-local/")
 
 
 def resolve_model(name: str | None) -> str:
-    """Apelido ou preset -> llama-local/<preset>[#esforço]. Vazio = padrão."""
+    """Apelido, radiance/<id> ou llama-local/<preset> -> nome completo[#esforço]. Sem prefixo = llama-local
+    (os presets do router). Vazio = padrão."""
     if not name:
         return DEFAULT_MODEL
     base, sep, variant = name.strip().partition("#")
     if base in MODEL_ALIASES:
         base = MODEL_ALIASES[base]
-    elif not base.startswith("llama-local/"):
+    elif not base.startswith(PROVIDERS):
         base = f"llama-local/{base}"
     return base + (sep + variant if variant else "")
 ARGV_LIMIT = 20_000  # acima disso a especificação vai como anexo (--file), longe do limite de 32k do Windows
@@ -89,6 +94,8 @@ ALLOWED_ROOTS = [Path(p).resolve() for p in
 # Travas que antes eram só texto na skill (valem para qualquer cliente: CLI, MCP, Codex, Antigravity).
 MAX_ROUNDS = 3        # 1 execução + 2 voltas de correção por sessão; depois disso o arquiteto assume
 SPEC_WARN_LINES = 60  # acima disso a especificação provavelmente está do tamanho do código
+SCOPE_WARN_FILES = 4  # 06/12: OK com 2-3 arquivos a alterar; 5 e 8 esgotaram os passos sem editar
+SPEC_FILE = ".delegar/especificacao.md"  # cópia da especificação no worktree: sobrevive à compactação
 
 # 05/12/2026: modo conversa (opt-in, --conversa ID). O executor ganha a ferramenta arquiteto_perguntar
 # (tools/arquiteto_mcp.py, injetada por OPENCODE_CONFIG_CONTENT, sem tocar no opencode.json global) e o agente
@@ -98,7 +105,7 @@ ARQUITETO_MCP = Path(__file__).resolve().parent / "arquiteto_mcp.py"
 CONV_AGENT = "delegado-conversa"
 CONV_MAX_PERGUNTAS = 3
 # Espera máxima por resposta: 600 s foi o testado no spike (OpenCode 2.4.2) e fica abaixo dos 900 s do sleep-idle do
-# roteador, que descarregaria o modelo e o cache.
+# roteador e do ttl de 15 min do Radiance, que descarregariam o modelo e o cache.
 CONV_ESPERA_S = 600
 
 
@@ -114,6 +121,42 @@ def router_ok() -> bool:
             return r.status == 200
     except OSError:
         return False
+
+
+def radiance_ok() -> bool:
+    """O Radiance no ar. Pelo /v1/models, não pelo /health: ocioso (ttl 15 min) o modelo descarrega, o /health
+    responde 503 e o primeiro pedido o recarrega em ~17 s."""
+    try:
+        with urllib.request.urlopen(f"{RADIANCE_URL}/v1/models", timeout=5) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+def troca_ok() -> bool:
+    """O roteador troca (tools/troca.py, porta 8090) no ar: ele liga o servidor do modelo pedido sozinho."""
+    try:
+        with urllib.request.urlopen(f"{TROCA_URL}/troca", timeout=5) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+def server_check(model: str) -> None:
+    """O servidor do modelo escolhido precisa estar no ar (radiance/ na porta 8000, llama-local/ na 8080), a menos
+    que o troca esteja no ar: o OpenCode fala com ele, e ele liga o servidor certo."""
+    if troca_ok():
+        return
+    if model.startswith("radiance/"):
+        if not radiance_ok():
+            raise DelegarError(f"o Radiance não responde em {RADIANCE_URL}/v1/models. Suba com "
+                               r"C:\Users\plepl\llm\start-radiance.cmd (pare antes qualquer llama-server: "
+                               "router, agent/main.py, prompt_traps).")
+    elif not router_ok():
+        raise DelegarError(f"{model} roda no router do llama.cpp, que não responde em {ROUTER_URL}/health. "
+                           r"Pare o Radiance (C:\Users\plepl\llm\stop-radiance.cmd; os dois não cabem na VRAM) e "
+                           r"suba C:\Users\plepl\llm\start-opencode-router.cmd. Ou use o padrão "
+                           f"{DEFAULT_MODEL}.")
 
 
 def git(workdir: Path, *args: str) -> subprocess.CompletedProcess:
@@ -140,14 +183,11 @@ def check_workdir(path: str | Path, require_git: bool = True) -> Path:
     return Path(r.stdout.strip()).resolve() if require_git else p
 
 
-def preflight(workdir: str | Path, require_git: bool = True) -> Path:
+def preflight(workdir: str | Path, require_git: bool = True, model: str = DEFAULT_MODEL) -> Path:
     if not OPENCODE_CLI.exists():
         raise DelegarError(f"opencode-cli não encontrado em {OPENCODE_CLI} (defina OPENCODE_CLI).")
     root = check_workdir(workdir, require_git)
-    if not router_ok():
-        raise DelegarError(f"llama-server não responde em {ROUTER_URL}/health. Suba o roteador: "
-                           r"C:\Users\plepl\llm\start-opencode-router.cmd (e feche o agent/main.py, "
-                           "que usa a mesma porta).")
+    server_check(model)
     return root
 
 
@@ -350,7 +390,7 @@ def _audit_original_tests(root: Path, wt: Path, files: list[str], before: dict[s
                 p = wt / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(orig_bytes)
-            baseline_verify = run_verify(verify, wt)
+            baseline_verify = run_verify(verify, wt, root=root)
         finally:
             for rel, cur_bytes in saved_executor.items():
                 p = wt / rel
@@ -489,14 +529,30 @@ def conversa_resumo(conv: Path) -> list[dict]:
     return out
 
 
+COMPACTION_MIN_CTX = 30_000  # abaixo disso uma queda de contexto não é compactação
+
+
+def _track_context(info: dict, ctx: int) -> None:
+    """Pico de contexto e compactações (o `opencode run --format json` não emite evento de compactação:
+    ela aparece como o contexto caindo para menos da metade de um passo para o outro)."""
+    last = info.get("ctx_last", 0)
+    if last >= COMPACTION_MIN_CTX and ctx < last / 2:
+        info["compactions"] = info.get("compactions", 0) + 1
+    info["ctx_last"] = ctx
+    info["ctx_peak"] = max(info.get("ctx_peak", 0), ctx)
+
+
 def run_executor(message: str, workdir: Path, model: str, title: str, session: str | None,
                  timeout: int, raw_log: Path, on_start: Callable[[int], None] | None = None,
                  agent: str = "delegado", stall_s: int = 0, conv: Path | None = None,
                  on_question: Callable[[dict | None], None] | None = None) -> dict:
     # --standalone: servidor privado na pasta de trabalho. Sem ele, o `run` usa o serviço de fundo do
     # OpenCode, que ignora o cwd e trabalha na pasta do serviço (o executor escreveu no repo errado).
+    # --print-logs: os logs do servidor privado (provedor, MCP, erros) vão para <log>.opencode.log, um por
+    # execução; o stdout fica só com o JSON. Nível em DELEGAR_OPENCODE_LOG (padrão info; debug para mais).
     cmd = [str(OPENCODE_CLI), "run", "--standalone", "--agent", agent, "-m", model,
-           "--format", "json", "--auto", "--title", title]
+           "--format", "json", "--auto", "--title", title,
+           "--print-logs", "--log-level", os.environ.get("DELEGAR_OPENCODE_LOG", "info")]
     if session:
         cmd += ["--session", session]
     if len(message) > ARGV_LIMIT:
@@ -507,13 +563,15 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
         cmd.append(message)
 
     info = {"session": session, "texts": [], "events": Counter(), "tools": Counter(),
-            "tokens": Counter(), "steps": 0, "timeout": False, "exit": None, "loop": None, "stall": None}
+            "tokens": Counter(), "steps": 0, "timeout": False, "exit": None, "loop": None, "stall": None,
+            "ctx_peak": 0, "ctx_last": 0, "compactions": 0, "retries": 0}
     last_event = [time.monotonic()]  # atualizado a cada evento JSON do opencode (lido pelo vigia da trava)
     recent: deque[str] = deque(maxlen=LOOP_WINDOW)  # assinaturas (ferramenta + entrada) das últimas chamadas
     denied = 0
     last_progress_snap = snapshot(workdir) if (workdir / ".git").exists() else None
     t0 = time.monotonic()
-    with raw_log.open("w", encoding="utf-8") as raw:
+    with raw_log.open("w", encoding="utf-8") as raw, \
+            raw_log.with_suffix(".opencode.log").open("w", encoding="utf-8", errors="replace") as srv_log:
         # stdin fechado: com stdin que não é TTY, o `opencode run` lê dele e espera EOF (travou assim).
         # PWD=workdir: o opencode (Bun) usa a variável PWD, se existir, como pasta do projeto, antes do
         # cwd real. Herdada do Git Bash ou de quem subiu o MCP, ela apontava para outra pasta (o LLMs).
@@ -521,7 +579,7 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
         if conv is not None:
             env.update(conversa_env(conv))
         proc = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+                                stderr=srv_log, text=True, encoding="utf-8", errors="replace")
         if on_start:
             on_start(proc.pid)
 
@@ -617,11 +675,18 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
                         info["loop"] = reason
                         proc.kill()
                         break
+                if kind == "retry":  # erro de transporte com o llama-server (06/12: 5 min sem resposta)
+                    info["retries"] += 1
                 if kind == "step_finish":
                     info["steps"] += 1
                     tok = part.get("tokens") or {}
                     for k in ("input", "output", "reasoning"):
                         info["tokens"][k] += tok.get(k, 0)
+                    # tokens.input é só a entrada nova do passo; o contexto do passo é ela + o cache lido.
+                    # 06/12: o arquiteto leu a soma de input (193K) como contexto; o pico real foi 110K.
+                    ctx = tok.get("input", 0) + (tok.get("cache") or {}).get("read", 0)
+                    if ctx:
+                        _track_context(info, ctx)
             proc.wait(timeout=30)
         finally:
             watchdog.cancel()
@@ -632,31 +697,209 @@ def run_executor(message: str, workdir: Path, model: str, title: str, session: s
     return info
 
 
-def run_verify(cmd: str, workdir: Path) -> dict:
-    """Roda sem shell quando dá: o cmd.exe não entende `.venv/Scripts/python` (barra normal).
-    Com pipe ou redirecionamento, cai no shell e o caminho precisa vir no formato do Windows."""
+# ---------------------------------------------------------------- depuração: sessão exportada e diagnóstico
+
+def export_session(session: str | None, dest: Path) -> Path | None:
+    """Salva a sessão inteira do OpenCode (raciocínio, entradas e saídas completas das ferramentas,
+    compactações) ao lado do log bruto. O stream --format json não traz o raciocínio nem o resumo da
+    compactação; em 06/12 só o banco do OpenCode mostrou por que o Erro 3 terminou mudo. Nunca falha a
+    delegação: sem sessão, sem CLI ou com erro, devolve None."""
+    if not session or not OPENCODE_CLI.exists() or os.environ.get("DELEGAR_SEM_EXPORT") == "1":
+        return None
+    try:
+        r = subprocess.run([str(OPENCODE_CLI), "session", "export", session, "--standalone"],
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        if r.returncode != 0 or not r.stdout.strip().startswith(b"{"):
+            return None
+        dest.write_bytes(r.stdout)
+        return dest
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _tool_brief(name: str, inp: dict) -> str:
+    """Uma chamada de ferramenta em poucas palavras: leitura com faixa, comando, padrão de busca."""
+    path = inp.get("path") or inp.get("filePath") or inp.get("file_path") or ""
+    if name == "read":
+        if inp.get("offset") or inp.get("limit"):
+            start = int(inp.get("offset") or 1)
+            end = start + int(inp["limit"]) - 1 if inp.get("limit") else "fim"
+            return f"read {path}:{start}-{end}"
+        return f"read {path} (INTEIRO)"
+    if name in ("shell", "bash"):
+        return f"{name} {str(inp.get('command', ''))[:70]}"
+    if name in ("grep", "glob"):
+        return f"{name} {str(inp.get('pattern', ''))[:40]}" + (f" em {path}" if path else "")
+    return f"{name} {path}".strip()
+
+
+def diagnose(export: dict) -> str:
+    """Tabela passo a passo de uma sessão exportada (export_session): contexto (entrada nova + cache lido),
+    saída, tempo, volume de raciocínio e as ferramentas de cada passo, com as compactações marcadas.
+    É a leitura que faltou em 06/12 para separar 'contexto estourado' de 'passos esgotados'."""
+    rows, steps, peak, compactions = [], 0, 0, 0
+    reads_full = reads_part = edits = 0
+    first_edit = None
+    reasoning_total = 0
+    last = None
+    for m in export.get("messages", []):
+        kind = m.get("type")
+        if kind == "user":
+            text = " ".join(p.get("text", "") for p in (m.get("content") or []) if isinstance(p, dict)) \
+                or m.get("text", "")
+            rows.append(f"-- mensagem do arquiteto ({len(text)} caracteres)")
+            continue
+        if kind == "compaction":
+            compactions += 1
+            rows.append(f"-- COMPACTAÇÃO automática: o resumo tem {len(m.get('summary') or '')} caracteres; "
+                        "a mensagem original pode ter saído da janela")
+            continue
+        if kind != "assistant":
+            continue
+        steps += 1
+        tok = m.get("tokens") or {}
+        ctx = tok.get("input", 0) + (tok.get("cache") or {}).get("read", 0)
+        peak = max(peak, ctx)
+        t = m.get("time") or {}
+        dur = ((t.get("completed") or 0) - (t.get("created") or 0)) / 1000
+        reasoning = sum(len(p.get("text", "")) for p in (m.get("content") or []) if p.get("type") == "reasoning")
+        reasoning_total += reasoning
+        tools = []
+        for p in m.get("content") or []:
+            if p.get("type") != "tool":
+                continue
+            name, inp = p.get("name", "?"), (p.get("state") or {}).get("input") or {}
+            if name == "read":
+                if inp.get("offset") or inp.get("limit"):
+                    reads_part += 1
+                else:
+                    reads_full += 1
+            if name in ("edit", "write", "patch", "multiedit"):
+                edits += 1
+                first_edit = first_edit or steps
+            status = (p.get("state") or {}).get("status")
+            tools.append(_tool_brief(name, inp) + ("" if status in (None, "completed") else f" [{status}]"))
+        last = m
+        rows.append(f"{steps:>3} | ctx {ctx:>7} | saída {tok.get('output', 0):>6} | {dur:>5.0f} s | "
+                    f"raciocínio {reasoning:>6} | " + ("; ".join(tools) or f"(sem ferramenta, fim: {m.get('finish')})"))
+    head = [
+        f"passos: {steps}   pico de contexto: {peak}   compactações: {compactions or 'nenhuma'}",
+        f"leituras: {reads_full} inteiras, {reads_part} por trecho   edições: {edits}"
+        + (f" (a primeira no passo {first_edit})" if first_edit else " (nenhuma)"),
+        f"raciocínio: {reasoning_total} caracteres no total",
+    ]
+    if last is not None:
+        lt = last.get("tokens") or {}
+        head.append(f"último passo: fim={last.get('finish')}, saída {lt.get('output', 0)} tokens"
+                    + (" (TERMINOU SEM TEXTO)" if lt.get("output", 0) <= 1 else ""))
+    return "\n".join(head + ["", "passo | contexto | saída | tempo | raciocínio (caracteres) | ferramentas"] + rows)
+
+
+def diagnose_target(target: str) -> str:
+    """Diagnóstico a partir de um arquivo .sessao.json, de um log bruto (.jsonl) com a exportação ao lado,
+    ou de um id de sessão (ses_...), que é exportado na hora."""
+    p = Path(target)
+    if p.suffix == ".jsonl" and p.with_suffix(".sessao.json").exists():
+        p = p.with_suffix(".sessao.json")
+    if p.is_file():
+        return diagnose(json.loads(p.read_text(encoding="utf-8")))
+    if target.startswith("ses_"):
+        tmp = Path(tempfile.gettempdir()) / f"delegar-diag-{target}.json"
+        if export_session(target, tmp):
+            return diagnose(json.loads(tmp.read_text(encoding="utf-8")))
+        raise DelegarError(f"não consegui exportar a sessão {target} (OpenCode CLI em {OPENCODE_CLI})")
+    raise DelegarError(f"nada para diagnosticar em {target}: passe um .sessao.json, um log bruto ou ses_...")
+
+
+def _split_verify_cmd(cmd: str) -> list[str]:
+    tokens = shlex.split(cmd, posix=(os.name != "nt"))
+    if os.name == "nt":
+        cleaned = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        return cleaned
+    return tokens
+
+
+def _resolve_verify_exe(exe_token: str, workdir: Path, root: Path | None) -> str:
+    p = Path(exe_token)
+    if p.is_absolute():
+        return exe_token
+    bases = [workdir]
+    has_sep = ("/" in exe_token) or ("\\" in exe_token)
+    if root is not None and has_sep and root.resolve() != workdir.resolve():
+        bases.append(root)
+    for base in bases:
+        cand = base / exe_token
+        if cand.is_file():  # is_file: uma pasta com o nome do programa (ex.: node/) não é o programa
+            return str(cand)
+        for ext in (".exe", ".cmd", ".bat"):
+            if cand.with_suffix(ext).is_file():
+                return str(cand.with_suffix(ext))
+    return exe_token
+
+
+_FIRST_TOKEN = re.compile(r"""^\s*("[^"]*"|'[^']*'|[^\s|&<>]+)""")
+# cmd.exe: 9009 = programa não reconhecido; a mensagem de caminho inexistente sai com exit 1
+# (sem acentos: o cmd escreve em cp850 e a saída é lida como utf-8, então "não" chega estragado)
+_SHELL_NOT_FOUND = ("pode encontrar o caminho especificado", "cannot find the path specified",
+                    "reconhecido como um comando interno", "is not recognized as an internal or external command")
+
+
+def _resolve_shell_cmd(cmd: str, workdir: Path, root: Path | None) -> str:
+    """Comando com |&<> roda pelo shell: resolve só o primeiro programa (o .venv relativo não existe no
+    worktree, porque o .venv é ignorado pelo git) e deixa o resto do comando como veio."""
+    m = _FIRST_TOKEN.match(cmd)
+    if not m:
+        return cmd
+    tok = m.group(1)
+    bare = tok[1:-1] if tok[0] in "\"'" else tok
+    resolved = _resolve_verify_exe(bare, workdir, root)
+    if resolved == bare:
+        return cmd
+    quoted = f'"{resolved}"' if " " in resolved else resolved
+    return cmd[:m.start(1)] + quoted + cmd[m.end(1):]
+
+
+def run_verify(cmd: str, workdir: Path, root: Path | None = None) -> dict:
+    """Executa comando de verificação no workdir; no Windows preserva barras invertidas e
+    resolve executáveis relativos (ex.: .venv/Scripts/python.exe) a partir de `root` quando ausentes no worktree."""
     t0 = time.monotonic()
     if any(c in cmd for c in "|&<>"):
-        argv, shell = cmd, True
+        argv, shell = _resolve_shell_cmd(cmd, workdir, root), True
     else:
-        argv, shell = shlex.split(cmd), False
-        exe = workdir / argv[0]
-        if exe.exists() or exe.with_suffix(".exe").exists():
-            argv[0] = str(exe)
+        argv, shell = _split_verify_cmd(cmd), False
+        if argv:
+            argv[0] = _resolve_verify_exe(argv[0], workdir, root)
+    spawn_error = False
     try:
         r = subprocess.run(argv, cwd=workdir, shell=shell, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=600)
         out, code = (r.stdout + r.stderr).strip().splitlines(), r.returncode
-    except (OSError, subprocess.TimeoutExpired) as e:
+        if shell and code != 0 and len(out) <= 3 and (
+                code == 9009 or any(s in " ".join(out).lower() for s in _SHELL_NOT_FOUND)):
+            spawn_error = True  # o shell não achou o programa: não é teste reprovado
+    except OSError as e:
+        out, code, spawn_error = [f"{type(e).__name__}: {e}"], -1, True
+    except subprocess.TimeoutExpired as e:
         out, code = [f"{type(e).__name__}: {e}"], -1
-    return {"cmd": cmd, "exit": code, "tail": out[-25:], "seconds": round(time.monotonic() - t0, 1)}
+    return {
+        "cmd": cmd,
+        "exit": code,
+        "tail": out[-25:],
+        "seconds": round(time.monotonic() - t0, 1),
+        "spawn_error": spawn_error,
+    }
 
 
 # ---------------------------------------------------------------- travas: escopo e voltas
 
 def parse_scope(spec: str) -> list[str] | None:
-    """Caminhos das linhas `- criar: X` e `- alterar: X (...)` da seção `## Arquivos`.
-    Aceita glob (`src/*.py`). None quando a especificação não declara escopo."""
+    """Caminhos das linhas `- criar: X` e `- alterar: X (...)` da seção Arquivos (qualquer nível de título).
+    Aceita listas (`a, b`, `a; b`, `a e b`), anotação entre parênteses depois de cada caminho e globs
+    (`src/*.py`). None quando a especificação não declara escopo."""
     paths, inside = [], False
     for line in spec.splitlines():
         s = line.strip()
@@ -668,10 +911,24 @@ def parse_scope(spec: str) -> list[str] | None:
         kind, _, rest = s[1:].strip().partition(":")
         if kind.strip().lower() not in ("criar", "alterar") or not rest.strip():
             continue
-        path = rest.strip().split()[0].strip("`'\",")
-        if path:
+        rest = re.sub(r"\([^)]*\)", " ", rest)      # anotação: "`a.py` (função x), `b.py`"
+        rest = re.split(r"\s[—–-]\s", rest)[0]      # nota depois de travessão: "`a.py` — só a função x"
+        for i, seg in enumerate(re.split(r",|;|\s+e\s+", rest)):
+            tokens = seg.split()
+            if not tokens:
+                continue
+            path = tokens[0].strip("`'\"")
+            if i > 0 and not _looks_like_path(path):  # o primeiro vale sempre (Makefile, Dockerfile)
+                break  # prosa: o que vem depois não é lista de caminhos
             paths.append(path.replace("\\", "/").removeprefix("./"))
+            if len(tokens) > 1:
+                break
     return paths or None
+
+
+def _looks_like_path(tok: str) -> bool:
+    """Barra, extensão ou glob: depois do primeiro item, `foo` ou "que" numa nota não viram caminho."""
+    return bool(tok) and ("/" in tok or "\\" in tok or "*" in tok or re.search(r"\.\w+$", tok) is not None)
 
 
 def out_of_scope(files: list[str], scope: list[str]) -> list[str]:
@@ -716,6 +973,9 @@ def resolve_scope(spec: str, session: str | None, force: bool) -> tuple[list[str
     if lines > SPEC_WARN_LINES:
         warnings.append(f"especificação com {lines} linhas (> {SPEC_WARN_LINES}): talvez valha escrever o código")
     scope = parse_scope(spec)
+    if scope and len(scope) > SCOPE_WARN_FILES:
+        warnings.append(f"escopo com {len(scope)} arquivos (> {SCOPE_WARN_FILES}): em 06/12, as tarefas de 5 e 8 "
+                        "arquivos esgotaram os 40 passos sem editar; fatie em delegações menores")
     if session:
         history = session_history(session)
         if len(history) >= MAX_ROUNDS and not force:
@@ -752,6 +1012,18 @@ def run_status(info: dict, reported: str) -> str:
     return reported
 
 
+def with_verify(status: str, vres: dict | None) -> str:
+    """O status vem do relatório do executor; um OK com a verificação reprovada ou sem rodar não é OK limpo.
+    06/12: Erro 1 e B1 saíram "OK" com a verificação nem iniciada (FileNotFoundError em 0,0 s)."""
+    if not vres or not status.upper().startswith("OK"):
+        return status
+    if vres.get("spawn_error"):
+        return "OK (VERIFICAÇÃO NÃO RODOU)"
+    if vres["exit"] != 0:
+        return "OK (VERIFICAÇÃO FALHOU)"
+    return status
+
+
 def build_message(spec: str, verify: str | None, dirty_before: dict[str, str]) -> str:
     """Especificação + verificação + aviso de árvore suja. 29/11/2026: o executor achou mudanças não
     commitadas que não eram dele e gastou passos tentando entender o diff em vez de editar."""
@@ -784,6 +1056,9 @@ def _unblock(info: dict, wt: Path, model: str, title: str, timeout: int, raw_log
     info["tokens"] = Counter(info["tokens"]) + Counter(i2["tokens"])
     info["tools"] = Counter(info["tools"]) + Counter(i2["tools"])
     info["seconds"] = round(info["seconds"] + i2["seconds"], 1)
+    info["ctx_peak"] = max(info.get("ctx_peak", 0), i2.get("ctx_peak", 0))
+    info["compactions"] = info.get("compactions", 0) + i2.get("compactions", 0)
+    info["retries"] = info.get("retries", 0) + i2.get("retries", 0)
     info["timeout"] = info["timeout"] or i2["timeout"]
     info["exit"] = i2["exit"]
     final = i2["texts"][-1].strip() if i2["texts"] else ""
@@ -803,7 +1078,7 @@ def delegate(spec: str, workdir: str | Path = HOME_REPO, verify: str | None = No
     scope, warnings = resolve_scope(spec, session, force)
     if conversa and any(conversa_dir(conversa).glob("pergunta-*.json")):  # o limite e a métrica contam a pasta toda
         raise DelegarError(f"a conversa {conversa} já foi usada: use um id novo para cada execução")
-    root = preflight(workdir)
+    root = preflight(workdir, model=model)
     conv: Path | None = None
     agent = "delegado"
     on_question = None
@@ -841,6 +1116,14 @@ def delegate(spec: str, workdir: str | Path = HOME_REPO, verify: str | None = No
         worktree_path = str(wt)
         try:
             _sync_dirty_to_worktree(root, wt, before)
+            # 06/12: a compactação automática do OpenCode tirou a especificação da janela e o executor gastou
+            # 31 passos recuperando o que perdeu. A cópia em arquivo fica para ele reler. Escrita antes do
+            # snapshot do worktree, ela não conta como mudança do executor; sai antes de aplicar no repo.
+            spec_path = wt / SPEC_FILE
+            spec_path.parent.mkdir(parents=True, exist_ok=True)
+            spec_path.write_text(message, encoding="utf-8")
+            message += (f"\n\nEsta especificação também está no arquivo {SPEC_FILE} (fora do escopo; não edite). "
+                        "Se a conversa for resumida no meio do trabalho, releia esse arquivo antes de seguir.")
             lf_before = _capture_lf_files(wt)
             wt_before = snapshot(wt)
             notify("executando", {})
@@ -862,15 +1145,26 @@ def delegate(spec: str, workdir: str | Path = HOME_REPO, verify: str | None = No
             if eol_normalized:
                 warnings.append("fim de linha CRLF normalizado de volta para LF em: " + ", ".join(eol_normalized))
             wt_after = snapshot(wt)
-            files = changed_files(wt_before, wt_after)
+            files = [f for f in changed_files(wt_before, wt_after)
+                     if not f.replace("\\", "/").startswith(SPEC_FILE.split("/")[0] + "/")]
+            shutil.rmtree(wt / SPEC_FILE.split("/")[0], ignore_errors=True)
             oos = out_of_scope(files, scope)
 
             notify("verificando", {})
-            vres = run_verify(verify, wt) if verify else None
+            vres = run_verify(verify, wt, root=root) if verify else None
             test_audit = _audit_original_tests(root, wt, files, before, verify)
             if test_audit:
                 bv = test_audit.get("baseline_verify")
-                if bv and bv["exit"] != 0:
+                if bv and bv.get("spawn_error"):
+                    warnings.append(
+                        "arquivo(s) de teste pré-existente(s) alterado(s) pelo executor, mas o comando de "
+                        "verificação pré-executor falhou ao iniciar o processo (erro de spawn)"
+                    )
+                    if lock_tests:  # trava ligada e a linha de base não rodou: na dúvida, não aplica
+                        tests_locked_failed = True
+                        warnings.append("travar_testes: sem linha de base para comparar, o diff que mexe em "
+                                        "testes não foi aplicado (worktree preservado)")
+                elif bv and bv["exit"] != 0:
                     warnings.append("testes pré-existentes foram alterados e a versão original FALHOU na verificação")
                     if lock_tests:
                         tests_locked_failed = True
@@ -909,11 +1203,15 @@ def delegate(spec: str, workdir: str | Path = HOME_REPO, verify: str | None = No
             raise
 
     final = info["texts"][-1].strip() if info["texts"] else ""
+    exported = export_session(info.get("session"), raw_log.with_suffix(".sessao.json"))
     result = {
+        "session_export": str(exported) if exported else None,
         "when": stamp, "workdir": str(root), "model": model, "retry": bool(session),
-        "session": info["session"], "status": run_status(info, parse_status(final)),
+        "session": info["session"], "status": with_verify(run_status(info, parse_status(final)), vres),
         "seconds": info["seconds"], "steps": info["steps"], "opencode_exit": info["exit"],
         "tokens": dict(info["tokens"]), "tools": dict(info["tools"]),
+        "ctx_peak": info.get("ctx_peak", 0), "compactions": info.get("compactions", 0),
+        "retries": info.get("retries", 0),
         "files": files, "new_files": new,
         "diff_stat": diff_stat,
         "verify": vres, "verify_exit": vres["exit"] if vres else None,
@@ -926,8 +1224,8 @@ def delegate(spec: str, workdir: str | Path = HOME_REPO, verify: str | None = No
         "stall": info.get("stall"), "unblock": info.get("unblock"),
     }
     keep = ["when", "workdir", "session", "model", "retry", "status", "seconds", "steps",
-            "tokens", "tools", "files", "spec_chars", "verify_exit", "scope", "out_of_scope",
-            "stall", "unblock"]
+            "tokens", "ctx_peak", "compactions", "retries", "tools", "files", "spec_chars", "verify_exit",
+            "scope", "out_of_scope", "stall", "unblock"]
     if conv is not None:
         perguntas = conversa_resumo(conv)
         espera = round(sum(p["espera_s"] or 0 for p in perguntas), 1)
@@ -946,7 +1244,7 @@ def consult(question: str, workdir: str | Path, session: str | None = None, mode
             on_state: Callable[[str, dict], None] | None = None) -> dict:
     """Modo consulta: o agente `consulta` (edição negada, shell só de leitura) lê e responde.
     Não exige git, não tem escopo nem verificação; a resposta traz as fontes para o arquiteto conferir."""
-    root = preflight(workdir, require_git=False)
+    root = preflight(workdir, require_git=False, model=model)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     (LOG_DIR / "delegar").mkdir(parents=True, exist_ok=True)
     raw_log = LOG_DIR / "delegar" / f"{stamp}-{os.getpid()}-consulta.jsonl"
@@ -956,6 +1254,7 @@ def consult(question: str, workdir: str | Path, session: str | None = None, mode
         info = run_executor(question.strip(), root, model, title, session, timeout, raw_log,
                             on_start=lambda pid: notify("executando", {"pid": pid}), agent="consulta")
     final = info["texts"][-1].strip() if info["texts"] else ""
+    exported = export_session(info.get("session"), raw_log.with_suffix(".sessao.json"))
     status = parse_status(final)
     if status not in ("OK", "INCONCLUSIVO", "SEM RELATÓRIO"):
         status = f"STATUS INVÁLIDO ({status})"  # ex.: o modelo copiou o molde "OK | INCONCLUSIVO"
@@ -964,11 +1263,13 @@ def consult(question: str, workdir: str | Path, session: str | None = None, mode
         "session": info["session"], "status": run_status(info, status),
         "seconds": info["seconds"], "steps": info["steps"], "opencode_exit": info["exit"],
         "tokens": dict(info["tokens"]), "tools": dict(info["tools"]), "answer": final,
+        "ctx_peak": info.get("ctx_peak", 0), "compactions": info.get("compactions", 0),
         "raw_log": str(raw_log), "spec_chars": len(question),
+        "session_export": str(exported) if exported else None,
     }
     with (LOG_DIR / "delegar.jsonl").open("a", encoding="utf-8") as m:
         keep = ("mode", "when", "workdir", "session", "model", "retry", "status", "seconds", "steps",
-                "tokens", "tools", "spec_chars")
+                "tokens", "ctx_peak", "compactions", "tools", "spec_chars")
         m.write(json.dumps({k: result[k] for k in keep}, ensure_ascii=False) + "\n")
     return result
 
@@ -979,10 +1280,22 @@ def format_consult_report(r: dict) -> str:
         f"== CONSULTA · status: {r['status']}",
         f"pasta: {r['workdir']}",
         f"sessão: {r['session']}   tempo: {r['seconds']} s   passos: {r['steps']}   "
-        f"tokens: entrada {tok.get('input', 0)}, saída {tok.get('output', 0)}",
+        f"tokens: entrada nova {tok.get('input', 0)}, saída {tok.get('output', 0)}   "
+        f"pico de contexto: {r.get('ctx_peak', 0)}"
+        + (f" ({r['compactions']} compactação(ões))" if r.get("compactions") else ""),
         "", "-- resposta do leitor (confira as fontes antes de usar)",
-        r["answer"] or "(o leitor não devolveu texto)", "", f"log bruto: {r['raw_log']}",
+        r["answer"] or "(o leitor não devolveu texto)", "", *_debug_lines(r),
     ])
+
+
+def _debug_lines(r: dict) -> list[str]:
+    """Onde depurar: o stream JSON, os logs do servidor do OpenCode e a sessão inteira exportada."""
+    raw = Path(r["raw_log"])
+    lines = [f"log bruto: {raw}", f"logs do OpenCode: {raw.with_suffix('.opencode.log')}"]
+    if r.get("session_export"):
+        lines.append(f"sessão completa (com raciocínio): {r['session_export']} — passo a passo: "
+                     f"delegar.py --diagnostico {r['session_export']}")
+    return lines
 
 
 def format_report(r: dict) -> str:
@@ -994,8 +1307,11 @@ def format_report(r: dict) -> str:
         f"pasta: {r['workdir']}",
         f"sessão: {r['session']}   tempo: {r['seconds']} s   passos: {r['steps']}   "
         f"saída do opencode: {r['opencode_exit']}",
-        f"tokens do executor: entrada {tok.get('input', 0)}, saída {tok.get('output', 0)}, "
-        f"raciocínio {tok.get('reasoning', 0)}",
+        f"contexto: pico de {r.get('ctx_peak', 0)} tokens num passo"
+        + (f", {r['compactions']} compactação(ões) automática(s)" if r.get("compactions") else ", sem compactação")
+        + (f", {r['retries']} nova(s) tentativa(s) com o llama-server" if r.get("retries") else ""),
+        f"tokens somados nos passos (não é o contexto): entrada nova {tok.get('input', 0)}, "
+        f"saída {tok.get('output', 0)} (o raciocínio vem dentro da saída)",
         "ferramentas: " + (", ".join(f"{k}×{v}" for k, v in
                                      sorted(r["tools"].items(), key=lambda kv: -kv[1])) or "nenhuma"),
         "",
@@ -1021,7 +1337,8 @@ def format_report(r: dict) -> str:
                          f"{r['session']}")
     if r["verify"]:
         v = r["verify"]
-        lines += ["", f"-- verificação (rodada pelo delegar, não pelo executor): exit {v['exit']} em {v['seconds']} s"]
+        tag = " [ERRO AO EXECUTAR COMANDO]" if v.get("spawn_error") else ""
+        lines += ["", f"-- verificação (rodada pelo delegar, não pelo executor): exit {v['exit']} em {v['seconds']} s{tag}"]
         lines += ["   " + x for x in v["tail"]]
     if r.get("test_audit"):
         ta = r["test_audit"]
@@ -1029,7 +1346,10 @@ def format_report(r: dict) -> str:
         lines += ["", f"-- AUDITORIA DE TESTES ORIGINAIS: {mods}"]
         bv = ta.get("baseline_verify")
         if bv:
-            verdict = "PASSOU" if bv["exit"] == 0 else "FALHOU"
+            if bv.get("spawn_error"):
+                verdict = "ERRO AO EXECUTAR COMANDO (spawn)"
+            else:
+                verdict = "PASSOU" if bv["exit"] == 0 else "FALHOU"
             lines += [f"   testes pré-executor: {verdict} (exit {bv['exit']} em {bv['seconds']} s)"]
             if bv["exit"] != 0:
                 lines += ["   " + x for x in bv["tail"][-15:]]
@@ -1041,7 +1361,7 @@ def format_report(r: dict) -> str:
             lines.append(f"   P{p['n']}: {p['pergunta']}")
             lines.append(f"   R{p['n']}: {p['resposta'] if p['resposta'] is not None else '(sem resposta)'}")
     lines += ["", "-- relatório do executor", r["executor_report"] or "(o executor não devolveu texto)",
-              "", f"log bruto: {r['raw_log']}"]
+              "", *_debug_lines(r)]
     return "\n".join(lines)
 
 
@@ -1079,7 +1399,7 @@ def main() -> int:
     ap.add_argument("--session", help="ID de sessão do OpenCode para uma volta de correção")
     ap.add_argument("--workdir", default=str(HOME_REPO), help="repositório onde o executor trabalha")
     ap.add_argument("--model", default=DEFAULT_MODEL, type=resolve_model,
-                    help="preset (llama-local/<id>) ou apelido: " + ", ".join(MODEL_ALIASES)
+                    help="radiance/<id>, preset (llama-local/<id>) ou apelido: " + ", ".join(MODEL_ALIASES)
                     + "; sufixo #esforço opcional (ex.: abl#low)")
     ap.add_argument("--title", default="delegar")
     ap.add_argument("--timeout", type=int, default=1800, help="segundos (padrão 1800)")
@@ -1097,8 +1417,17 @@ def main() -> int:
                     help="espera a conversa ID ter uma pergunta (imprime e sai com 10) ou a execução acabar (sai com 0)")
     ap.add_argument("--responder", metavar="ID",
                     help="entrega a resposta (o arquivo posicional, ou - para stdin) à pergunta pendente da conversa ID")
+    ap.add_argument("--diagnostico", metavar="ALVO",
+                    help="passo a passo de uma execução: um .sessao.json, um log bruto (.jsonl) ou um id ses_...")
     args = ap.parse_args()
 
+    if args.diagnostico:
+        try:
+            print(diagnose_target(args.diagnostico))
+        except DelegarError as e:
+            print(f"ERRO: {e}")
+            return 2
+        return 0
     if args.esperar:
         return esperar_pergunta(args.esperar, args.timeout)
     if args.spec is None:

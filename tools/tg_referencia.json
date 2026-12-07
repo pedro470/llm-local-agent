@@ -205,19 +205,19 @@
  },
  "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf|<=8K": {
   "melhor": 51.0,
-  "amostras": 29
+  "amostras": 621
  },
  "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf|<=16K": {
   "melhor": 50.5,
-  "amostras": 556
+  "amostras": 562
  },
  "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf|<=32K": {
   "melhor": 51.8,
-  "amostras": 366
+  "amostras": 690
  },
  "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf|<=64K": {
   "melhor": 52.1,
-  "amostras": 1019
+  "amostras": 1717
  },
  "Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf|<=16K": {
   "melhor": 49.4,
@@ -238,5 +238,9 @@
  "Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf|<=128K": {
   "melhor": 46.9,
   "amostras": 50
+ },
+ "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf|<=128K": {
+  "melhor": 47.6,
+  "amostras": 382
  }
 }

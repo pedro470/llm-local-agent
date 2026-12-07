@@ -1,12 +1,18 @@
 """Contrato das funções puras e do fluxo v4 (worktree, EOL, auditoria de testes, laço) de tools/delegar.py."""
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+# Isola os testes: nada vai para logs/ do repositório nem chama a CLI do OpenCode (antes de importar o delegar).
+os.environ.setdefault("DELEGAR_LOG_DIR", tempfile.mkdtemp(prefix="delegar-test-"))
+os.environ.setdefault("DELEGAR_SEM_EXPORT", "1")
 
 import tools.delegar as delegar
 from tools.delegar import (
@@ -361,6 +367,270 @@ class TestTravaDeRaciocinio(unittest.TestCase):
             self.assertIn("TRAVA:", rep)
             self.assertIn("--session ses_trava", rep)
             self.assertIn("clímax", rep)
+
+
+class TestMelhoriasWindowsEEscopo(unittest.TestCase):
+    def test_parse_scope_virgulas_e_h1(self):
+        spec = (
+            "# Arquivos\n"
+            "- alterar: `worker/alinhador.py`, worker/test/test_alinhador.py (corrige v5, deriva)\n"
+            "- criar: front/nova.mjs, front/css/nova.css\n"
+        )
+        self.assertEqual(
+            delegar.parse_scope(spec),
+            [
+                "worker/alinhador.py",
+                "worker/test/test_alinhador.py",
+                "front/nova.mjs",
+                "front/css/nova.css",
+            ],
+        )
+
+    def test_run_verify_resolve_venv_do_repo_e_spawn_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            wt = Path(td) / "wt"
+            (repo / ".venv" / "Scripts").mkdir(parents=True)
+            (wt).mkdir(parents=True)
+            (repo / ".venv" / "pyvenv.cfg").write_text(
+                f"home = {Path(sys.base_prefix)}\ninclude-system-site-packages = false\n",
+                encoding="utf-8",
+            )
+            exe_alvo = repo / ".venv" / "Scripts" / "python.exe"
+            shutil.copy2(sys.executable, exe_alvo)
+            (wt / "check.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+
+            res = delegar.run_verify(r".\.venv\Scripts\python.exe check.py", wt, root=repo)
+            self.assertEqual(res["exit"], 0, res)
+            self.assertFalse(res["spawn_error"])
+
+            err = delegar.run_verify(r".\.venv\Scripts\nao_existe.exe check.py", wt, root=wt)
+            self.assertEqual(err["exit"], -1)
+            self.assertTrue(err["spawn_error"])
+
+    def test_audit_spawn_error_nao_trava_nem_finge_falha_de_teste(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_repo(Path(td))
+            spec = "## Arquivos\n- alterar: app.py, test_app.py\n"
+
+            def fake_exec_edit(_msg, wt, *_a, **_kw):
+                (wt / "app.py").write_bytes(b"def soma(a, b):\n    return a + b\n")
+                (wt / "test_app.py").write_bytes(b"from app import soma\nassert soma(2, 2) == 4  # editado\n")
+                return {
+                    "session": "ses_spawn",
+                    "texts": ["STATUS: OK\nARQUIVOS: app.py, test_app.py\nVERIFICACAO: ok\nNOTAS: ok"],
+                    "events": {},
+                    "tools": {"edit": 2},
+                    "tokens": {"input": 10, "output": 10, "reasoning": 0},
+                    "steps": 2,
+                    "timeout": False,
+                    "exit": 0,
+                    "loop": None,
+                    "seconds": 1.0,
+                }
+
+            with mock.patch.object(delegar, "ALLOWED_ROOTS", [Path(td).resolve()]), \
+                 mock.patch.object(delegar, "preflight", return_value=repo.resolve()), \
+                 mock.patch.object(delegar, "run_executor", side_effect=fake_exec_edit):
+                r = delegar.delegate(
+                    spec,
+                    repo,
+                    verify=".venv/Scripts/executavel_inexistente.exe test_app.py",
+                    lock_tests=True,
+                )
+            # trava ligada e linha de base que não rodou: na dúvida não aplica (06/12, revisão do diff do Gemini)
+            self.assertTrue(r["tests_locked_failed"])
+            self.assertIsNotNone(r["worktree_preserved"])
+            self.assertNotIn(b"# editado", (repo / "test_app.py").read_bytes())
+            self.assertTrue(any("erro de spawn" in w for w in r["warnings"]))
+            self.assertEqual(r["status"], "OK (VERIFICAÇÃO NÃO RODOU)")
+            rep = delegar.format_report(r)
+            self.assertIn("ERRO AO EXECUTAR COMANDO", rep)
+            _remove_worktree(repo, Path(r["worktree_preserved"]))
+
+    def test_delegar_mcp_max_wait_e_granularidade(self):
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import delegar_mcp
+        self.assertLessEqual(delegar_mcp.MAX_WAIT, 120)
+        ins = delegar_mcp.mcp.instructions
+        for trecho in ("ESCOPO E CONTEXTO", "1 a 3 arquivos", "256K", "## Se houver conflito",
+                       "estado de partida", "conversa=True", "sessao=", "diagnostico"):
+            self.assertIn(trecho, ins)
+        self.assertNotIn("linhas exatas", ins)  # contraria a skill: o executor acha as linhas com grep
+        self.assertNotIn("contrato exato", ins)
+
+
+class TestAjustes20261206(unittest.TestCase):
+    """Ajustes da análise do uso real de 06/12 (logs/delegar-uso-real-20261206/RESULTADO.md)."""
+
+    def test_track_context_conta_compactacao_e_pico(self):
+        info = {}
+        for ctx in (7_630, 41_256, 110_176, 11_420, 50_000, 102_738):  # o Erro 3 de 06/12
+            delegar._track_context(info, ctx)
+        self.assertEqual(info["ctx_peak"], 110_176)
+        self.assertEqual(info["compactions"], 1)
+        info2 = {}
+        for ctx in (20_000, 8_000, 9_000):  # queda abaixo do mínimo não é compactação
+            delegar._track_context(info2, ctx)
+        self.assertEqual(info2.get("compactions", 0), 0)
+
+    def test_with_verify(self):
+        self.assertEqual(delegar.with_verify("OK", {"exit": 0}), "OK")
+        self.assertEqual(delegar.with_verify("OK", {"exit": 1}), "OK (VERIFICAÇÃO FALHOU)")
+        self.assertEqual(delegar.with_verify("OK", {"exit": -1, "spawn_error": True}),
+                         "OK (VERIFICAÇÃO NÃO RODOU)")
+        self.assertEqual(delegar.with_verify("BLOQUEADO", {"exit": 1}), "BLOQUEADO")
+        self.assertEqual(delegar.with_verify("OK", None), "OK")
+
+    def test_parse_scope_e_anotacoes_e_crase(self):
+        spec = ("## Arquivos\n"
+                "- alterar: `a.py` (função `x`, linhas 10-20), `b.py` e `c/d.mjs` — só a função `foo`\n"
+                "- criar: e.py e f.py; g.py\n")
+        self.assertEqual(delegar.parse_scope(spec), ["a.py", "b.py", "c/d.mjs", "e.py", "f.py", "g.py"])
+
+    def test_escopo_largo_avisa(self):
+        spec = "## Arquivos\n- alterar: `a.py`, `b.py`, `c.py`, `d.py`, `e.py`\n"
+        _, warnings = delegar.resolve_scope(spec, None, False)
+        self.assertTrue(any("escopo com 5 arquivos" in w for w in warnings))
+
+    def test_shell_resolve_venv_relativo_do_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, wt = Path(td) / "repo", Path(td) / "wt"
+            (repo / ".venv" / "Scripts").mkdir(parents=True)
+            wt.mkdir()
+            exe = repo / ".venv" / "Scripts" / "py.cmd"
+            exe.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+            cmd = r".venv\Scripts\py.cmd ok && echo fim"
+            self.assertEqual(delegar._resolve_shell_cmd(cmd, wt, repo), f"{exe} ok && echo fim")
+            (wt / "node").mkdir()  # pasta com o nome do programa não é o programa
+            self.assertEqual(delegar._resolve_verify_exe("node", wt, repo), "node")
+            if sys.platform == "win32":
+                res = delegar.run_verify(cmd, wt, root=repo)
+                self.assertEqual(res["exit"], 0, res)
+                err = delegar.run_verify(r".venv\Scripts\nao_existe.cmd && echo fim", wt, root=repo)
+                self.assertTrue(err["spawn_error"], err)
+
+    def test_especificacao_em_arquivo_no_worktree(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_repo(Path(td))
+            spec = "## Arquivos\n- alterar: app.py\n\nDobre a soma."
+            seen = {}
+
+            def fake_exec(msg, wt, *_a, **_kw):
+                f = wt / delegar.SPEC_FILE
+                seen["arquivo"] = f.read_text(encoding="utf-8") if f.is_file() else None
+                seen["msg"] = msg
+                (wt / "app.py").write_bytes(b"def soma(a, b):\n    return 2 * (a + b)\n")
+                return {"session": "ses_x", "texts": ["STATUS: OK\nARQUIVOS: app.py\nVERIFICACAO: ok\nNOTAS: -"],
+                        "events": {}, "tools": {"edit": 1}, "tokens": {"input": 5, "output": 5},
+                        "steps": 2, "timeout": False, "exit": 0, "loop": None, "seconds": 1.0,
+                        "ctx_peak": 60_000, "compactions": 1, "retries": 0}
+
+            with mock.patch.object(delegar, "ALLOWED_ROOTS", [Path(td).resolve()]), \
+                 mock.patch.object(delegar, "preflight", return_value=repo.resolve()), \
+                 mock.patch.object(delegar, "run_executor", side_effect=fake_exec):
+                r = delegar.delegate(spec, repo)
+            self.assertIn("Dobre a soma.", seen["arquivo"])
+            self.assertIn(delegar.SPEC_FILE, seen["msg"])
+            self.assertEqual(r["files"], ["app.py"])  # a cópia da especificação não conta como mudança
+            self.assertEqual(r["out_of_scope"], [])
+            self.assertFalse((repo / ".delegar").exists())
+            self.assertEqual((r["ctx_peak"], r["compactions"]), (60_000, 1))
+            rep = delegar.format_report(r)
+            self.assertIn("pico de 60000", rep)
+            self.assertIn("1 compactação", rep)
+            last = (delegar.LOG_DIR / "delegar.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+            self.assertEqual(json.loads(last)["compactions"], 1)
+
+    def test_diagnose_de_sessao_exportada(self):
+        def asst(ctx_in, cache, out, parts, finish="tool-calls"):
+            return {"type": "assistant", "finish": finish, "time": {"created": 0, "completed": 2000},
+                    "tokens": {"input": ctx_in, "output": out, "cache": {"read": cache}}, "content": parts}
+        read_all = {"type": "tool", "name": "read", "state": {"status": "completed", "input": {"path": "s.py"}}}
+        read_part = {"type": "tool", "name": "read",
+                     "state": {"status": "completed", "input": {"path": "s.py", "offset": 10, "limit": 5}}}
+        edit = {"type": "tool", "name": "edit", "state": {"status": "completed", "input": {"filePath": "s.py"}}}
+        export = {"messages": [
+            {"type": "user", "content": [{"type": "text", "text": "faça X"}]},
+            asst(5_000, 0, 50, [{"type": "reasoning", "text": "pensando"}, read_all]),
+            asst(2_000, 100_000, 60, [read_part]),
+            {"type": "compaction", "summary": "resumo"},
+            asst(9_000, 3_000, 40, [edit]),
+            asst(100, 11_000, 1, [], finish="stop"),
+        ]}
+        out = delegar.diagnose(export)
+        self.assertIn("pico de contexto: 102000", out)
+        self.assertIn("compactações: 1", out)
+        self.assertIn("1 inteiras, 1 por trecho", out)
+        self.assertIn("a primeira no passo 3", out)
+        self.assertIn("TERMINOU SEM TEXTO", out)
+        self.assertIn("read s.py (INTEIRO)", out)
+        self.assertIn("read s.py:10-14", out)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "x.sessao.json"
+            p.write_text(json.dumps(export), encoding="utf-8")
+            self.assertEqual(delegar.diagnose_target(str(Path(td) / "x.jsonl")), out)
+
+    def test_mcp_registra_chamadas_e_diagnostico(self):
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import delegar_mcp as dm
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(dm, "CALLS", Path(td) / "calls.jsonl"), mock.patch.object(dm, "JOBS", Path(td)):
+            job = {"id": "abc123", "state": "concluido", "created": 0.0, "updated": 0.0, "model": "m",
+                   "report": "r", "workdir": td, "result": {},
+                   "events": [{"t": 1.0, "state": "executando", "pid": 9}]}
+            dm._save(job)
+            out = dm.diagnostico("abc123")
+            self.assertIn("+    1.0 s  executando (pid 9)", out)
+            lines = [json.loads(x) for x in (Path(td) / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([e["event"] for e in lines], ["inicio", "fim"])
+            self.assertEqual(lines[0]["args"], {"alvo": "abc123"})
+            self.assertEqual(lines[1]["result"], out)
+            self.assertIn("ERRO", dm.diagnostico("naoexiste1"))
+
+
+class TestRadiance20261207(unittest.TestCase):
+    """07/12: o padrão é o Radiance (porta 8000); os presets do router seguem como llama-local/<preset>."""
+
+    def test_resolve_model(self):
+        self.assertEqual(delegar.resolve_model(None), "radiance/qwen4-35b")
+        self.assertEqual(delegar.resolve_model("qwen#low"), "radiance/qwen4-35b#low")
+        self.assertEqual(delegar.resolve_model("abl"), "llama-local/inkling2-mini-unbound-v31")
+        self.assertEqual(delegar.resolve_model("radiance/qwen4-35b"), "radiance/qwen4-35b")
+        self.assertEqual(delegar.resolve_model("inkling"), "llama-local/inkling2-mini-unbound-v31")
+        self.assertEqual(delegar.resolve_model("inkling2-mini-unbound-v31"), "llama-local/inkling2-mini-unbound-v31")
+
+    def test_server_check_escolhe_o_servidor_do_modelo(self):
+        with mock.patch.object(delegar, "troca_ok", return_value=False), \
+                mock.patch.object(delegar, "radiance_ok", return_value=True), \
+                mock.patch.object(delegar, "router_ok", return_value=False):
+            delegar.server_check("radiance/qwen4-35b#high")  # não levanta: o router não importa
+            with self.assertRaisesRegex(delegar.DelegarError, "stop-radiance"):
+                delegar.server_check("llama-local/inkling2-mini-unbound-v31")
+        with mock.patch.object(delegar, "troca_ok", return_value=False), \
+                mock.patch.object(delegar, "radiance_ok", return_value=False):
+            with self.assertRaisesRegex(delegar.DelegarError, "start-radiance"):
+                delegar.server_check(delegar.DEFAULT_MODEL)
+
+    def test_server_check_com_troca_no_ar_aceita_qualquer_modelo(self):
+        # 07/12: com o troca (porta 8090) no ar, ele liga o servidor certo; nenhum dos dois precisa estar de pé.
+        with mock.patch.object(delegar, "troca_ok", return_value=True), \
+                mock.patch.object(delegar, "radiance_ok", return_value=False), \
+                mock.patch.object(delegar, "router_ok", return_value=False):
+            delegar.server_check("llama-local/inkling2-mini-unbound-v31")
+            delegar.server_check(delegar.DEFAULT_MODEL)
+
+    def test_radiance_ok_aceita_modelo_descarregado(self):
+        # Ocioso, o /health responde 503; o /v1/models responde 200 e é o que conta.
+        resp = mock.MagicMock(status=200)
+        resp.__enter__.return_value = resp
+        with mock.patch.object(delegar.urllib.request, "urlopen", return_value=resp) as u:
+            self.assertTrue(delegar.radiance_ok())
+            self.assertTrue(u.call_args[0][0].endswith("/v1/models"))
 
 
 if __name__ == "__main__":

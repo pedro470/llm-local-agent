@@ -742,7 +742,7 @@ if __name__ == "__main__":
         print(resumir_log_texto(log, ["erros=<Error>", r"compute_ms=Compute dispatch waited (?P<v>[\d.]+) ms",
                                       r"draws_ms=(?P<v>[\d.]+) ms of draws held"]))
         print("\n" + "=" * 60 + "\n" + releases_texto("zortos293/Lichii", "build-341", "shader,ocarina"))
-        print("\n" + "=" * 60 + "\n" + ler_config_texto(str(MODELS_INI), "qwen4-35b-128k"))
-        print("\n" + "=" * 60 + "\n" + medir_vram_texto("qwen4-35b-128k"))
+        print("\n" + "=" * 60 + "\n" + ler_config_texto(str(MODELS_INI), "inkling2-mini-unbound-v31"))
+        print("\n" + "=" * 60 + "\n" + medir_vram_texto("inkling2-mini-unbound-v31"))
     else:
         _server().run(transport="stdio")
