@@ -35,6 +35,10 @@ LOG = LLM / "troca.log"
 MIKUPAD = LLM / "mikupad" / "mikupad.html"
 LOCAL_ORIGIN = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
 RADIANCE_MODELS = {"qwen4-35b"}
+# Modelos em que a mensagem de sistema vira mensagem de usuário. Medido em 09/12/2026 no Gemma 4 heretic: com
+# texto de sistema + histórico ele pulou o raciocínio em 0 de 5 tentativas (enable_thinking ligado); com o mesmo
+# texto no papel de usuário pensou em 8 de 8. O Gemma 3 já não tinha papel de sistema.
+SYSTEM_AS_USER_PREFIXES = ("gemma4",)
 BACKENDS = {
     "radiance": {"port": 8000, "exe": "radiance.exe", "ready": "/v1/models",
                  "start": LLM / "start-radiance.cmd", "stop": LLM / "stop-radiance.cmd"},
@@ -135,6 +139,18 @@ def backend_for(model: str) -> str:
     return "radiance" if model.split("/")[-1] in RADIANCE_MODELS else "llama"
 
 
+def system_as_user(model: str, data: dict) -> bool:
+    """Troca o papel system por user nas mensagens, para os modelos de SYSTEM_AS_USER_PREFIXES. True se mudou."""
+    if not model.split("/")[-1].startswith(SYSTEM_AS_USER_PREFIXES):
+        return False
+    changed = False
+    for m in data.get("messages") or []:
+        if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+            m["role"] = "user"
+            changed = True
+    return changed
+
+
 def router_models() -> list[str]:
     ini = (LLM / "models.ini").read_text(encoding="utf-8", errors="replace")
     return [l.strip()[1:-1] for l in ini.splitlines() if l.strip().startswith("[") and l.strip() != "[*]"]
@@ -202,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
             target = state["ativo"]
             if not target:
                 return self.send_json(400, {"error": {"message": 'troca: pedido sem "model" e nenhum servidor no ar'}})
+        if model and system_as_user(model, data):
+            body = json.dumps(data).encode()
         self.serve(target, "POST", body)
 
     def serve(self, target: str, method: str, body: bytes) -> None:
