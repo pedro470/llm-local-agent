@@ -8,10 +8,18 @@ terminarem; pedidos para o mesmo servidor passam direto. Respostas em streaming 
 
 uso: python tools/troca.py   (sobe pelo C:\\Users\\plepl\\llm\\start-troca.cmd, no boot)
 Estado: GET /troca  -> {"ativo": "radiance" | "llama" | null, "em_andamento": n}
+
+Harnesses de escrita (09/12/2026):
+- GET /mikupad serve o Mikupad (um HTML só) da mesma origem do troca, então ele nem precisa de CORS.
+- CORS só para páginas locais (http://127.0.0.1:* e http://localhost:*): um site qualquer aberto no navegador
+  não consegue usar o modelo nem provocar troca.
+- GET desconhecido (ex.: /props) é repassado ao servidor que já está no ar; POST sem "model" também. Nenhum dos
+  dois provoca troca.
 """
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -24,6 +32,8 @@ from pathlib import Path
 LLM = Path(os.environ.get("TROCA_LLM_DIR", r"C:\Users\plepl\llm"))
 PORT = int(os.environ.get("TROCA_PORT", "8090"))
 LOG = LLM / "troca.log"
+MIKUPAD = LLM / "mikupad" / "mikupad.html"
+LOCAL_ORIGIN = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
 RADIANCE_MODELS = {"qwen4-35b"}
 BACKENDS = {
     "radiance": {"port": 8000, "exe": "radiance.exe", "ready": "/v1/models",
@@ -136,13 +146,32 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def send_json(self, code: int, obj) -> None:
-        body = json.dumps(obj).encode()
+    def cors(self) -> None:
+        """Libera só origens locais. Sem cabeçalho, o navegador barra a página de fora."""
+        origin = self.headers.get("Origin", "")
+        if LOCAL_ORIGIN.match(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers",
+                             self.headers.get("Access-Control-Request-Headers") or "*")
+
+    def send_body(self, code: int, body: bytes, ctype: str) -> None:
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.cors()
         self.end_headers()
         self.wfile.write(body)
+
+    def send_json(self, code: int, obj) -> None:
+        self.send_body(code, json.dumps(obj).encode(), "application/json")
+
+    def do_OPTIONS(self):  # preflight do navegador
+        self.send_response(204)
+        self.cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
         if self.path in ("/troca", "/health"):
@@ -150,36 +179,56 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") == "/v1/models":
             ids = sorted(RADIANCE_MODELS) + router_models()
             return self.send_json(200, {"object": "list", "data": [{"id": i, "object": "model"} for i in ids]})
-        self.send_json(404, {"error": {"message": f"rota desconhecida: {self.path}"}})
+        if self.path.rstrip("/") == "/mikupad":
+            if not MIKUPAD.is_file():
+                return self.send_json(404, {"error": {"message": f"Mikupad não instalado em {MIKUPAD}"}})
+            return self.send_body(200, MIKUPAD.read_bytes(), "text/html; charset=utf-8")
+        # Qualquer outro GET (ex.: /props) vai ao servidor que já está no ar, sem provocar troca.
+        target = state["ativo"]
+        if not target or not running(target):
+            return self.send_json(404, {"error": {"message": f"rota desconhecida e nenhum servidor no ar: {self.path}"}})
+        self.serve(target, "GET", b"")
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         try:
-            model = json.loads(body).get("model", "")
+            data = json.loads(body)
         except ValueError:
             return self.send_json(400, {"error": {"message": "corpo não é JSON"}})
-        target = backend_for(model)
+        model = data.get("model") if isinstance(data, dict) else None
+        if model:
+            target = backend_for(model)
+        else:  # sem "model" (ex.: /tokenize): fica no servidor atual, não derruba o que está na VRAM
+            target = state["ativo"]
+            if not target:
+                return self.send_json(400, {"error": {"message": 'troca: pedido sem "model" e nenhum servidor no ar'}})
+        self.serve(target, "POST", body)
+
+    def serve(self, target: str, method: str, body: bytes) -> None:
         try:
             acquire(target)
         except Exception as e:  # noqa: BLE001 - o erro vai ao cliente
             log(f"falha ao ligar {target}: {e}")
             return self.send_json(503, {"error": {"message": f"troca: {e}"}})
         try:
-            self.forward(target, body)
+            self.forward(target, method, body)
         finally:
             release()
 
-    def forward(self, target: str, body: bytes) -> None:
+    def forward(self, target: str, method: str, body: bytes) -> None:
         conn = http.client.HTTPConnection("127.0.0.1", BACKENDS[target]["port"], timeout=3600)
         headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length", "connection")}
         headers["Content-Length"] = str(len(body))
         try:
-            conn.request("POST", self.path, body=body, headers=headers)
+            conn.request(method, self.path, body=body or None, headers=headers)
             resp = conn.getresponse()
             self.send_response(resp.status)
             for k, v in resp.getheaders():
-                if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                # O CORS é decidido aqui: os cabeçalhos access-control-* do servidor de modelo não passam.
+                if (k.lower() not in ("transfer-encoding", "connection", "content-length", "vary")
+                        and not k.lower().startswith("access-control-")):
                     self.send_header(k, v)
+            self.cors()
             self.end_headers()
             while chunk := resp.read1(65536):
                 self.wfile.write(chunk)
