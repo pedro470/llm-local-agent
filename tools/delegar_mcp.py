@@ -145,7 +145,7 @@ AG_AGENTAPI = AG_DIR / "bin" / "agentapi.bat"
 mcp = MCPServer("delegar", instructions=(
     "Delegação de tarefas de código a um modelo local (git worktree isolado, guarda de EOL, auditoria de testes "
     "originais). Modelos (parâmetro modelo, apelido, radiance/<id> ou llama-local/<preset>): 'qwen' (padrão, Qwen 4 "
-    "35B-A3B oficial com MTP no Radiance, 128K, ~80 t/s). No router do llama.cpp: 'abl' ou 'inkling' (Inkling 2 "
+    "35B-A3B oficial com MTP no Radiance, 256K, ~70-80 t/s). No router do llama.cpp: 'abl' ou 'inkling' (Inkling 2 "
     "Mini abliterated, 128K, mais lento). O roteador troca (porta 8090) liga o servidor certo sozinho; a troca leva ~30 s. Sufixo #esforço opcional no Qwen 4: "
     "off/low/high/xhigh (ex.: 'qwen#low').\n\n"
     "O EXECUTOR: capaz (lê, usa grep, roda testes e edita sozinho), mas não vê a sua conversa e cumpre a "

@@ -242,5 +242,17 @@
  "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf|<=128K": {
   "melhor": 47.6,
   "amostras": 382
+ },
+ "gemma-4-26b-a4b-it-heretic.q4_k_m.gguf|<=8K": {
+  "melhor": 44.2,
+  "amostras": 217
+ },
+ "gemma-4-26b-a4b-it-heretic.q6_k.gguf|<=8K": {
+  "melhor": 30.2,
+  "amostras": 217
+ },
+ "gemma-4-26b-a4b-it-heretic.q6_k.gguf|<=16K": {
+  "melhor": 26.9,
+  "amostras": 43
  }
 }

@@ -40,7 +40,7 @@ servidor ou VRAM.** Arquitetura e como rodar: `README.md`. Fases e roteiro: `TOD
   mesma VRAM. Pare o que está no ar antes de subir outro. Radiance para com `stop-radiance.cmd` (Ctrl-Break), nunca
   `taskkill /F` com a GPU em uso.
 - **VRAM é dedicada + compartilhada**: olhar só a dedicada esconde transbordo para a RAM (geração cai a ~1 t/s).
-  Use `vram_agora` do MCP casa. Teto limpo de dedicada: ~14,3–14,5 GiB.
+  Use `vram_agora` do MCP casa. O Radiance de produção (256K) ocupa ~15,3 GiB dedicados; acima disso, transbordo.
 - **Vulkan** precisa de `VK_LOADER_LAYERS_DISABLE=VK_LAYER_Twitch_Overlay` (sem isso, ErrorDeviceLost).
 - **Segurança do agente**: a proteção real é a cerca (`guard.py`) e a confirmação humana (elicitation, fail-closed),
   não o prompt. Ferramenta nova que escreve ou executa passa pelo `guard.py`.
