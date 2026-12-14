@@ -65,17 +65,18 @@ SPILL_MIN_DEDICATED_GIB = 1.0
 # ==============================================================================
 # Win32 & DXGI Structures & APIs
 # ==============================================================================
-kernel32 = ctypes.windll.kernel32
-psapi = ctypes.windll.psapi
-dxgi = ctypes.windll.dxgi
+kernel32 = ctypes.WinDLL("kernel32")
+psapi = ctypes.WinDLL("psapi")
+dxgi = ctypes.WinDLL("dxgi")
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_VM_READ = 0x0010
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 class LUID(ctypes.Structure):
     _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
 
-class DXGI_ADAPTER_DESC(ctypes.Structure):
+class DXGI_ADAPTER_DESC1(ctypes.Structure):
     _fields_ = [
         ("Description", wintypes.WCHAR * 128),
         ("VendorId", wintypes.UINT),
@@ -85,7 +86,8 @@ class DXGI_ADAPTER_DESC(ctypes.Structure):
         ("DedicatedVideoMemory", ctypes.c_size_t),
         ("DedicatedSystemMemory", ctypes.c_size_t),
         ("SharedSystemMemory", ctypes.c_size_t),
-        ("AdapterLuid", LUID)
+        ("AdapterLuid", LUID),
+        ("Flags", wintypes.UINT),
     ]
 
 class GUID(ctypes.Structure):
@@ -127,35 +129,42 @@ class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
 def get_dxgi_adapters():
     """Detecta as GPUs físicas do sistema via DXGI 64-bit."""
     adapters = []
+    Release_proto = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)
     try:
         factory = ctypes.c_void_p()
         iid = GUID(0x770aae78, 0xf26f, 0x4dba, (ctypes.c_ubyte * 8)(0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87))
-        if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0:
+        if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0 or not factory.value:
             return adapters
-        
-        vtable = ctypes.cast(factory, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-        EnumAdapters1_proto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))
-        EnumAdapters1 = EnumAdapters1_proto(vtable[12])
 
-        i = 0
-        while True:
-            adapter = ctypes.c_void_p()
-            if EnumAdapters1(factory, i, ctypes.byref(adapter)) != 0:
-                break
-            avtable = ctypes.cast(adapter, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-            GetDesc1_proto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DXGI_ADAPTER_DESC))
-            GetDesc1 = GetDesc1_proto(avtable[10])
-            desc = DXGI_ADAPTER_DESC()
-            if GetDesc1(adapter, ctypes.byref(desc)) == 0:
-                if desc.DedicatedVideoMemory > 0:
-                    luid_str = f"0x{desc.AdapterLuid.HighPart:08x}_0x{desc.AdapterLuid.LowPart:08x}".lower()
-                    adapters.append({
-                        "name": str(desc.Description),
-                        "dedicated_vram": desc.DedicatedVideoMemory,
-                        "shared_memory": desc.SharedSystemMemory,
-                        "luid": luid_str
-                    })
-            i += 1
+        vtable = ctypes.cast(factory, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        try:
+            EnumAdapters1_proto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))
+            EnumAdapters1 = EnumAdapters1_proto(vtable[12])
+            GetDesc1_proto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DXGI_ADAPTER_DESC1))
+
+            i = 0
+            while True:
+                adapter = ctypes.c_void_p()
+                if EnumAdapters1(factory, i, ctypes.byref(adapter)) != 0 or not adapter.value:
+                    break
+                avtable = ctypes.cast(adapter, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                try:
+                    GetDesc1 = GetDesc1_proto(avtable[10])
+                    desc = DXGI_ADAPTER_DESC1()
+                    if GetDesc1(adapter, ctypes.byref(desc)) == 0:
+                        if desc.DedicatedVideoMemory > 0:
+                            luid_str = f"0x{desc.AdapterLuid.HighPart:08x}_0x{desc.AdapterLuid.LowPart:08x}".lower()
+                            adapters.append({
+                                "name": str(desc.Description),
+                                "dedicated_vram": desc.DedicatedVideoMemory,
+                                "shared_memory": desc.SharedSystemMemory,
+                                "luid": luid_str
+                            })
+                finally:
+                    Release_proto(avtable[2])(adapter)
+                i += 1
+        finally:
+            Release_proto(vtable[2])(factory)
     except Exception as e:
         print(f"Aviso DXGI: {e}")
     return adapters
@@ -191,6 +200,30 @@ class PROCESSENTRY32(ctypes.Structure):
         ("szExeFile", ctypes.c_char * 260)
     ]
 
+dxgi.CreateDXGIFactory1.argtypes = [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+
+kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+kernel32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+
+kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+
+kernel32.Process32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+kernel32.Process32First.restype = wintypes.BOOL
+
+kernel32.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+kernel32.Process32Next.restype = wintypes.BOOL
+
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX), wintypes.DWORD]
+psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
 # Cache de nomes de processos e RAM
 _proc_name_cache = {}
 
@@ -199,18 +232,20 @@ def refresh_process_names_snapshot():
     global _proc_name_cache
     TH32CS_SNAPPROCESS = 0x00000002
     h_snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if h_snap and h_snap != -1:
+    if h_snap and h_snap != INVALID_HANDLE_VALUE:
+        snap_cache = {}
         try:
             pe = PROCESSENTRY32()
             pe.dwSize = ctypes.sizeof(PROCESSENTRY32)
             if kernel32.Process32First(h_snap, ctypes.byref(pe)):
                 while True:
                     exe_name = pe.szExeFile.decode("ansi", errors="ignore")
-                    _proc_name_cache[pe.th32ProcessID] = exe_name
+                    snap_cache[pe.th32ProcessID] = exe_name
                     if not kernel32.Process32Next(h_snap, ctypes.byref(pe)):
                         break
         finally:
             kernel32.CloseHandle(h_snap)
+        _proc_name_cache = snap_cache
 
 _model_cache = {}
 MODEL_PROCS = ("llama-server.exe", "strata.exe")
