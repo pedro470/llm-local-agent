@@ -67,8 +67,8 @@ def log(msg: str) -> None:
 
 def running(name: str) -> bool:
     out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {BACKENDS[name]['exe']}"], capture_output=True,
-                         text=True, creationflags=NO_WINDOW).stdout
-    return BACKENDS[name]["exe"].lower() in out.lower()
+                         text=True, errors="replace", creationflags=NO_WINDOW).stdout
+    return BACKENDS[name]["exe"].lower() in (out or "").lower()
 
 
 def ready(name: str) -> bool:
