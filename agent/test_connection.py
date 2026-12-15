@@ -27,7 +27,8 @@ def test_connection() -> bool:
             return False
         print(server.vram_report())
         ok, reply = send_chat([{"role": "user", "content": "Responda só: ok"}])
-        print(f"Resposta ({BACKEND}): {reply['message']['content'] if ok else reply}")
+        onde = "Radiance, pelo troca" if server.via_troca else BACKEND
+        print(f"Resposta ({onde}): {reply['message']['content'] if ok else reply}")
         return ok
     finally:
         server.stop()

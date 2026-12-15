@@ -3,20 +3,26 @@
 # Só lê. O agente não pode encerrar processos nem apagar nada (cerca do guard.py): quando acha um
 # problema, a conclusão diz o comando que o usuário deve rodar.
 name: diagnostico-agente
-description: Checklist de saúde do agente. Confere o servidor do modelo (llama-server), a memória livre do Windows, o espaço no disco C e o tamanho da quarentena (.trash), e diz o que fazer em cada problema. Só lê.
+description: Checklist de saúde do agente. Confere o servidor do modelo (Radiance ou llama-server), a memória livre do Windows, o espaço no disco C e o tamanho da quarentena (.trash), e diz o que fazer em cada problema. Só lê.
 
 steps:
-  # 1. llama-server: o main.py sobe um e o encerra ao sair. Dois ou mais = um órfão segurando ~8 GB
-  #    de VRAM e a porta 8080 (o Job Object evita isso, mas um servidor aberto à mão escapa dele).
+  # 1. Servidor do modelo. Desde 14/12/2026 o modelo oficial roda no Radiance (radiance.exe), ligado pelo
+  #    roteador troca; com um GGUF, o main.py sobe um llama-server e o encerra ao sair. Os dois juntos = VRAM
+  #    disputada. Dois llama-server = um órfão segurando VRAM e a porta 8080.
+  #    A lista inteira de processos fica numa variável só, porque o when olha uma variável por vez.
   - tool: run_command
-    args: {command: 'tasklist /FI "IMAGENAME eq llama-server.exe" /NH /FO CSV'}
+    args: {command: 'tasklist /NH /FO CSV'}
     save: processos
-  - say: "llama-server rodando (1 processo, o deste agente)."
-    when: {var: processos, matches: '^"llama-server\.exe"', not_matches: '(?s)llama-server\.exe.*llama-server\.exe'}
+  - say: "Servidor do modelo: Radiance rodando (ligado pelo troca)."
+    when: {var: processos, matches: '(?m)^"radiance\.exe"', not_matches: '(?m)^"llama-server\.exe"'}
+  - say: "Servidor do modelo: llama-server rodando (1 processo)."
+    when: {var: processos, matches: '(?m)^"llama-server\.exe"', not_matches: '(?s)(llama-server\.exe.*llama-server\.exe|radiance\.exe)'}
   - say: "Há mais de um llama-server rodando: um deles está órfão e ocupa VRAM. No PowerShell, rode tasklist /FI \"IMAGENAME eq llama-server.exe\" e encerre o PID que não é deste agente com taskkill /PID <pid>."
     when: {var: processos, matches: '(?s)llama-server\.exe.*llama-server\.exe'}
-  - say: "llama-server NÃO está rodando. Feche o agente e abra de novo com python agent/main.py."
-    when: {var: processos, not_matches: '^"llama-server\.exe"'}
+  - say: "Radiance e llama-server estão no ar ao mesmo tempo: disputam a VRAM. Pare um deles (stop-radiance.cmd ou stop-opencode-router.cmd)."
+    when: {var: processos, matches: '(?s)(radiance\.exe.*llama-server\.exe|llama-server\.exe.*radiance\.exe)'}
+  - say: "Nenhum servidor do modelo está rodando (nem Radiance nem llama-server). Feche o agente e abra de novo com python agent/main.py."
+    when: {var: processos, not_matches: '(?m)^"(radiance|llama-server)\.exe"'}
 
   # 2. Memória: o systeminfo escreve "Memória física disponível: 14.206 MB" (ponto de milhar do pt-BR).
   #    O grupo captura o que vem antes do ponto, ou seja, milhares de MB (~GB).

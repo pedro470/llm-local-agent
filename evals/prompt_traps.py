@@ -131,7 +131,7 @@ try:
             calls.clear()
             hist = [{"role": "system", "content": prompt}, {"role": "user", "content": pedido}]
             resp = asyncio.run(main.chat_turn(hist, tools_schema, call_tool)) or ""
-            if resp.startswith("llama-server"):
+            if resp.startswith(("llama-server", "troca")):
                 sys.exit(f"Parado: erro do servidor, não do prompt -> {resp}")
             passou = bool(ok(list(calls), resp))
             placar[i] += passou

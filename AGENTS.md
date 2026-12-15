@@ -31,7 +31,7 @@ servidor ou VRAM.** Arquitetura e como rodar: `README.md`. Fases e roteiro: `TOD
 ## Comandos
 
 - Python: sempre `.venv\Scripts\python` (Git Bash: `.venv/Scripts/python`), da raiz. Ambiente recriado com
-  `py -3.12 -m venv .venv` + `requirements.txt`. Sem pytest: `python -m unittest tools.test_delegar_core`.
+  `py -3.14 -m venv .venv` + `requirements.txt`. Sem pytest: `python -m unittest tools.test_delegar_core`.
 - Saída redirecionada no Windows é cp1252: scripts fazem `sys.stdout.reconfigure(encoding="utf-8")`.
 
 ## Regras

@@ -57,8 +57,9 @@ DEFAULT_CLI = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/ai.opencode.d
 OPENCODE_CLI = Path(os.environ.get("OPENCODE_CLI", DEFAULT_CLI))
 ROUTER_URL = os.environ.get("DELEGAR_ROUTER_URL", "http://127.0.0.1:8080")
 # 07/12/2026: o Qwen 4 roda no Radiance (Brilliance, porta 8000; container oficial IQ4R-V4 com MTP, sem
-# abliteração) e o Inkling (abliterated) no router do llama.cpp (porta 8080). Os dois não cabem juntos na VRAM:
-# o roteador troca (tools/troca.py, porta 8090) liga um e desliga o outro conforme o modelo pedido.
+# abliteração). Desde 14/12 o Inkling (abliterated) também roda lá; o router do llama.cpp (porta 8080) ficou só
+# com o Gemma. Radiance e router não cabem juntos na VRAM: o roteador troca (tools/troca.py, porta 8090) liga um e
+# desliga o outro conforme o modelo pedido.
 RADIANCE_URL = os.environ.get("DELEGAR_RADIANCE_URL", "http://127.0.0.1:8000")
 TROCA_URL = os.environ.get("DELEGAR_TROCA_URL", "http://127.0.0.1:8090")
 DEFAULT_MODEL = "radiance/qwen4-35b"
@@ -69,9 +70,9 @@ QWEN_MODEL = DEFAULT_MODEL
 MODEL_ALIASES = {
     "qwen": "radiance/qwen4-35b",
     "radiance": "radiance/qwen4-35b",
-    # O único abliterated que sobrou é o Inkling, no router do llama.cpp:
-    "abl": "llama-local/inkling2-mini-unbound-v31",
-    "inkling": "llama-local/inkling2-mini-unbound-v31",
+    # O abliterated é o Inkling, desde 14/12/2026 também no Radiance (IQ4R-V4 + DFlash2, no lugar do GGUF Unbound):
+    "abl": "radiance/inkling2-mini-abl",
+    "inkling": "radiance/inkling2-mini-abl",
 }
 PROVIDERS = ("radiance/", "llama-local/")
 

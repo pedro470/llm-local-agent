@@ -1,13 +1,16 @@
 """Roteador local (porta 8090): um endereço só para o OpenCode, que liga o servidor certo para cada modelo.
 
 - qwen4-35b -> Radiance (porta 8000, start-radiance.cmd / stop-radiance.cmd)
-- qualquer outro (presets do models.ini, como o Inkling) -> router do llama.cpp (porta 8080)
+- inkling2-mini-abl -> um segundo Radiance (porta 8001, start-radiance-inkling.cmd / stop-radiance-inkling.cmd),
+  desde 14/12/2026. Os dois Radiance são o mesmo radiance.exe: cada um é reconhecido pelo seu arquivo de PID.
+  (No mesmo YAML, num grupo exclusive, nenhum dos dois carregava: "the fleet has no room for it".)
+- qualquer outro (presets do models.ini, como o Gemma) -> router do llama.cpp (porta 8080)
 
 A VRAM é de um só: antes de ligar um, desliga o outro. A troca espera os pedidos em andamento no servidor atual
 terminarem; pedidos para o mesmo servidor passam direto. Respostas em streaming (SSE) são repassadas como chegam.
 
 uso: python tools/troca.py   (sobe pelo C:\\Users\\plepl\\llm\\start-troca.cmd, no boot)
-Estado: GET /troca  -> {"ativo": "radiance" | "llama" | null, "em_andamento": n}
+Estado: GET /troca  -> {"ativo": "radiance" | "inkling" | "llama" | null, "em_andamento": n}
 
 Harnesses de escrita (09/12/2026):
 - GET /mikupad serve o Mikupad (um HTML só) da mesma origem do troca, então ele nem precisa de CORS.
@@ -34,14 +37,18 @@ PORT = int(os.environ.get("TROCA_PORT", "8090"))
 LOG = LLM / "troca.log"
 MIKUPAD = LLM / "mikupad" / "mikupad.html"
 LOCAL_ORIGIN = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
-RADIANCE_MODELS = {"qwen4-35b"}
+# Modelo -> servidor; o que não estiver aqui vai ao router do llama.cpp.
+MODEL_BACKEND = {"qwen4-35b": "radiance", "inkling2-mini-abl": "inkling"}
 # Modelos em que a mensagem de sistema vira mensagem de usuário. Medido em 09/12/2026 no Gemma 4 heretic: com
 # texto de sistema + histórico ele pulou o raciocínio em 0 de 5 tentativas (enable_thinking ligado); com o mesmo
 # texto no papel de usuário pensou em 8 de 8. O Gemma 3 já não tinha papel de sistema.
 SYSTEM_AS_USER_PREFIXES = ("gemma4",)
 BACKENDS = {
-    "radiance": {"port": 8000, "exe": "radiance.exe", "ready": "/v1/models",
+    "radiance": {"port": 8000, "exe": "radiance.exe", "ready": "/v1/models", "pid": LLM / "radiance" / "radiance.pid",
                  "start": LLM / "start-radiance.cmd", "stop": LLM / "stop-radiance.cmd"},
+    "inkling": {"port": 8001, "exe": "radiance.exe", "ready": "/v1/models",
+                "pid": LLM / "radiance" / "inkling-abl.pid",
+                "start": LLM / "start-radiance-inkling.cmd", "stop": LLM / "stop-radiance-inkling.cmd"},
     "llama": {"port": 8080, "exe": "llama-server.exe", "ready": "/v1/models",
               "start": LLM / "start-opencode-router.cmd", "stop": LLM / "stop-opencode-router.cmd"},
 }
@@ -66,9 +73,18 @@ def log(msg: str) -> None:
 
 
 def running(name: str) -> bool:
-    out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {BACKENDS[name]['exe']}"], capture_output=True,
+    """Com arquivo de PID (os dois Radiance, mesmo radiance.exe): aquele PID vivo e com o nome do programa.
+    Sem ele (o router do llama.cpp): qualquer processo com o nome do programa."""
+    b = BACKENDS[name]
+    filtro = [f"IMAGENAME eq {b['exe']}"]
+    if "pid" in b:
+        try:
+            filtro += ["/FI", f"PID eq {int(b['pid'].read_text(encoding='ascii').strip())}"]
+        except (OSError, ValueError):
+            return False
+    out = subprocess.run(["tasklist", "/FI", *filtro], capture_output=True,
                          text=True, errors="replace", creationflags=NO_WINDOW).stdout
-    return BACKENDS[name]["exe"].lower() in (out or "").lower()
+    return b["exe"].lower() in (out or "").lower()
 
 
 def ready(name: str) -> bool:
@@ -97,7 +113,7 @@ def stop(name: str) -> None:
 def start(name: str) -> None:
     log(f"ligando {name}")
     script = str(BACKENDS[name]["start"])
-    if name == "radiance":  # o script espera o modelo carregar e volta
+    if name != "llama":  # os scripts do Radiance esperam o servidor responder e voltam
         subprocess.run(["cmd", "/c", script], capture_output=True, creationflags=NO_WINDOW, env=ENV)
     else:  # o router roda em primeiro plano: fica num processo à parte
         # Sem DETACHED_PROCESS: com ele o llama-server não subia (07/12). Saída do console em router-console.log.
@@ -119,9 +135,9 @@ def acquire(target: str) -> None:
         while state["ativo"] not in (None, target) and state["em_andamento"] > 0:
             cond.wait()
         if state["ativo"] != target or not running(target):
-            other = next(n for n in BACKENDS if n != target)
-            if running(other):
-                stop(other)
+            for other in BACKENDS:  # a VRAM é de um só: desliga qualquer outro que esteja no ar
+                if other != target and running(other):
+                    stop(other)
             state["ativo"] = None
             if not running(target) or not ready(target):
                 start(target)
@@ -136,7 +152,7 @@ def release() -> None:
 
 
 def backend_for(model: str) -> str:
-    return "radiance" if model.split("/")[-1] in RADIANCE_MODELS else "llama"
+    return MODEL_BACKEND.get(model.split("/")[-1], "llama")
 
 
 def system_as_user(model: str, data: dict) -> bool:
@@ -193,7 +209,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/troca", "/health"):
             return self.send_json(200, {"ativo": state["ativo"], "em_andamento": state["em_andamento"]})
         if self.path.rstrip("/") == "/v1/models":
-            ids = sorted(RADIANCE_MODELS) + router_models()
+            ids = sorted(MODEL_BACKEND) + router_models()
             return self.send_json(200, {"object": "list", "data": [{"id": i, "object": "model"} for i in ids]})
         if self.path.rstrip("/") == "/mikupad":
             if not MIKUPAD.is_file():

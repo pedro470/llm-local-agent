@@ -599,10 +599,12 @@ class TestRadiance20261207(unittest.TestCase):
     def test_resolve_model(self):
         self.assertEqual(delegar.resolve_model(None), "radiance/qwen4-35b")
         self.assertEqual(delegar.resolve_model("qwen#low"), "radiance/qwen4-35b#low")
-        self.assertEqual(delegar.resolve_model("abl"), "llama-local/inkling2-mini-unbound-v31")
+        # 14/12: o Inkling saiu do llama.cpp e foi para o Radiance.
+        self.assertEqual(delegar.resolve_model("abl"), "radiance/inkling2-mini-abl")
+        self.assertEqual(delegar.resolve_model("abl#low"), "radiance/inkling2-mini-abl#low")
         self.assertEqual(delegar.resolve_model("radiance/qwen4-35b"), "radiance/qwen4-35b")
-        self.assertEqual(delegar.resolve_model("inkling"), "llama-local/inkling2-mini-unbound-v31")
-        self.assertEqual(delegar.resolve_model("inkling2-mini-unbound-v31"), "llama-local/inkling2-mini-unbound-v31")
+        self.assertEqual(delegar.resolve_model("inkling"), "radiance/inkling2-mini-abl")
+        self.assertEqual(delegar.resolve_model("gemma4-26b-heretic-q6"), "llama-local/gemma4-26b-heretic-q6")
 
     def test_server_check_escolhe_o_servidor_do_modelo(self):
         with mock.patch.object(delegar, "troca_ok", return_value=False), \
@@ -610,7 +612,7 @@ class TestRadiance20261207(unittest.TestCase):
                 mock.patch.object(delegar, "router_ok", return_value=False):
             delegar.server_check("radiance/qwen4-35b#high")  # não levanta: o router não importa
             with self.assertRaisesRegex(delegar.DelegarError, "stop-radiance"):
-                delegar.server_check("llama-local/inkling2-mini-unbound-v31")
+                delegar.server_check("llama-local/gemma4-26b-heretic-q6")
         with mock.patch.object(delegar, "troca_ok", return_value=False), \
                 mock.patch.object(delegar, "radiance_ok", return_value=False):
             with self.assertRaisesRegex(delegar.DelegarError, "start-radiance"):
@@ -621,7 +623,7 @@ class TestRadiance20261207(unittest.TestCase):
         with mock.patch.object(delegar, "troca_ok", return_value=True), \
                 mock.patch.object(delegar, "radiance_ok", return_value=False), \
                 mock.patch.object(delegar, "router_ok", return_value=False):
-            delegar.server_check("llama-local/inkling2-mini-unbound-v31")
+            delegar.server_check("llama-local/gemma4-26b-heretic-q6")
             delegar.server_check(delegar.DEFAULT_MODEL)
 
     def test_radiance_ok_aceita_modelo_descarregado(self):

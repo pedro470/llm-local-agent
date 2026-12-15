@@ -1,7 +1,9 @@
 """
-Agente local: laço de conversa com o llama-server + ferramentas servidas pelo mcp_server.py.
+Agente local: laço de conversa com o modelo + ferramentas servidas pelo mcp_server.py.
 
-Arquitetura (dois processos filhos, os dois presos a Job Objects do Windows):
+O modelo oficial (desde 14/12/2026, o Inkling no Radiance) é servido pelo roteador troca (HTTP em 127.0.0.1:8090):
+aí o main.py não sobe servidor nenhum. Com um GGUF escolhido no menu, a arquitetura é a antiga
+(dois processos filhos, os dois presos a Job Objects do Windows):
   main.py ──CreateProcess──> llama-server.exe   (o modelo; HTTP em 127.0.0.1:8080, ver llama_server.py)
      │
      └──────CreateProcess──> python mcp_server.py   (o SDK usa CREATE_NO_WINDOW: o filho não tem console)

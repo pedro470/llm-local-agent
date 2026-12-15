@@ -1,8 +1,11 @@
 """
 Cliente do llama-server (llama.cpp nativo no Windows), que substitui o Ollama no Docker/WSL.
 
-O agente sobe o llama-server como processo filho, com o GGUF escolhido, e o encerra ao sair:
-um servidor = um modelo, e a VRAM volta ao sistema quando o agente termina.
+Dois modos, decididos pelo modelo escolhido:
+- Modelos do Radiance (TROCA_MODELS, o oficial desde 14/12/2026): o agente não sobe nada. Fala com o roteador
+  troca (porta 8090), que liga o Radiance do modelo pedido e desliga o que estiver no ar.
+- GGUF em models\\: o agente sobe o llama-server como processo filho e o encerra ao sair:
+  um servidor = um modelo, e a VRAM volta ao sistema quando o agente termina.
 
   main.py ──CreateProcess──> llama-server.exe -m <gguf> -c NUM_CTX -ngl 99 ...
      │  HTTP 127.0.0.1:8080  (API compatível com OpenAI: /v1/chat/completions, /health, /props)
@@ -31,20 +34,26 @@ LLM_HOME = Path(os.environ.get("LLM_HOME", Path.home() / "llm"))
 MODELS_DIR = LLM_HOME / "models"
 LOG_FILE = PROJECT_ROOT / "logs" / "llama-server.log"
 
-# Modelo oficial do agente: Inkling 2 Mini Unbound v3.1 desde 07/12/2026, o único GGUF no disco (o Qwen 4 passou
-# ao Radiance, que o agente não sobe; ver STATUS.md). Antes: qwen4-35b-a3b (05/12, 27/27 na prompt_traps),
+# Modelos servidos pelo roteador troca (tools/troca.py, porta 8090), que liga o Radiance certo sozinho. Com eles o
+# agente não sobe servidor nenhum: só fala HTTP com o troca, mandando o "model" de cada pedido (é por ele que o troca
+# escolhe o servidor). "kwargs" vai como chat_template_kwargs; "pid" é o arquivo de PID do Radiance (VRAM).
+TROCA_URL = os.environ.get("AGENT_TROCA_URL", "http://127.0.0.1:8090")
+TROCA_MODELS = {
+    "inkling2-mini-abl": {"kwargs": {"reasoning_effort": "medium"},
+                          "pid": LLM_HOME / "radiance" / "inkling-abl.pid"},
+    "qwen4-35b": {"kwargs": {}, "pid": LLM_HOME / "radiance" / "radiance.pid"},
+}
+
+# Modelo oficial do agente: desde 14/12/2026 o Inkling 2 Mini abliterated no Radiance, pelo troca (o GGUF Unbound
+# v3.1, oficial de 07/12 a 14/12, foi apagado). Antes: qwen4-35b-a3b (05/12, 27/27 na prompt_traps),
 # qwen3.8-27b (25/11), gemma4-12b-heretic (19/11) e gemma4-12b (27/10).
-OFFICIAL_MODEL = "inkling2-mini-unbound-v3.1"
+OFFICIAL_MODEL = "inkling2-mini-abl"
 
 # Argumentos padrão por modelo (pasta em MODELS_DIR), para os que não cabem inteiros nos 16 GiB. Valem quando
 # AGENT_EXTRA_ARGS está vazio. Inkling: os mesmos do preset do models.ini (experts de 10 camadas externas na CPU,
 # ub512, esforço medium, sampler oficial); "-lm none" (o --no-mmap saiu no b13001) porque, com mmap, os experts na
 # CPU viram CPU_Mapped e a RAM pagina (visto em 04/12 com o Qwen 4).
-MODEL_ARGS = {
-    "inkling2-mini-unbound-v3.1": ["-ot", r"blk\.(0|1|2|3|4|5|20|21|22|23)\.ffn_.*_exps\.=CPU", "-lm", "none",
-                                   "-ub", "512", "-ctk", "q8_0", "-ctv", "q8_0", "--reasoning-effort", "medium",
-                                   "--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0.0"],
-}
+MODEL_ARGS: dict[str, list[str]] = {}
 
 # Backend do llama.cpp: "vulkan" (oficial, decidido em 05/11/2026) ou "rocm". Trocar com AGENT_BACKEND.
 # Na bateria do agente o Vulkan fez 27/27 em 210 s de média contra 233 s do ROCm: o gemma4 pensa
@@ -62,6 +71,10 @@ NUM_CTX = int(os.environ.get("AGENT_NUM_CTX", "32768"))
 HOST = "127.0.0.1"  # só o loopback: nada fora desta máquina fala com o modelo
 PORT = int(os.environ.get("AGENT_PORT", "8080"))
 BASE_URL = f"http://{HOST}:{PORT}"
+
+# Para onde o send_chat manda: o llama-server próprio (padrão) ou o troca. O LlamaServer.start() decide.
+# O template do gemma4 só abre o canal de pensamento com enable_thinking; por isso é o padrão dos GGUF.
+_active = {"url": BASE_URL, "model": None, "kwargs": {"enable_thinking": True}, "name": "llama-server"}
 
 
 def _is_weights(p: Path) -> bool:
@@ -85,13 +98,9 @@ def _model_files() -> dict[str, Path]:
 
 
 def available_models() -> tuple[bool, list[str] | str]:
-    """Nomes dos modelos em MODELS_DIR (arquivo solto ou pasta com um GGUF)."""
-    if not MODELS_DIR.is_dir():
-        return (False, f"Pasta de modelos não existe: {MODELS_DIR}")
-    models = sorted(_model_files())
-    if not models:
-        return (False, f"Nenhum .gguf em {MODELS_DIR}")
-    return (True, models)
+    """Os modelos do troca (Radiance) e os GGUF em MODELS_DIR (arquivo solto ou pasta com um GGUF)."""
+    ggufs = sorted(_model_files()) if MODELS_DIR.is_dir() else []
+    return (True, list(TROCA_MODELS) + ggufs)
 
 
 def _server_command(model: str) -> tuple[list[str], dict]:
@@ -136,11 +145,22 @@ def _kill_on_close_job():
 class LlamaServer:
     def __init__(self, model: str):
         self.model = model
+        self.via_troca = model in TROCA_MODELS
         self.proc: subprocess.Popen | None = None
         self._job = None
         self._log = None
 
     def start(self) -> None:
+        if self.via_troca:
+            # Nada a subir: o troca liga o Radiance no primeiro pedido (wait_ready manda um pedido mínimo).
+            try:
+                requests.get(f"{TROCA_URL}/troca", timeout=3).raise_for_status()
+            except requests.RequestException:
+                raise RuntimeError(f"O troca não responde em {TROCA_URL}. Suba com "
+                                   r"C:\Users\plepl\llm\start-troca.cmd.") from None
+            _active.update(url=TROCA_URL, model=self.model, kwargs=TROCA_MODELS[self.model]["kwargs"], name="troca")
+            return
+        _active.update(url=BASE_URL, model=None, kwargs={"enable_thinking": True}, name="llama-server")
         # Porta já respondendo = outro servidor (provavelmente órfão de uma versão sem Job Object).
         try:
             requests.get(f"{BASE_URL}/health", timeout=1)
@@ -167,8 +187,18 @@ class LlamaServer:
             self._job = None  # sem job, o stop() do finally ainda encerra o servidor no caminho normal
 
     def wait_ready(self, timeout: float = 120) -> tuple[bool, str]:
-        # /health devolve 503 enquanto carrega os tensores na VRAM e 200 quando aceita pedidos.
         start = time.perf_counter()
+        if self.via_troca:
+            # Um pedido de 1 token: o troca desliga o que estiver no ar e liga o Radiance deste modelo.
+            try:
+                r = requests.post(f"{TROCA_URL}/v1/chat/completions", timeout=(5, timeout), json={
+                    "model": self.model, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]})
+            except requests.RequestException as e:
+                return (False, f"troca não respondeu: {e}")
+            if r.status_code != 200:
+                return (False, f"troca respondeu {r.status_code}: {r.text[:300]}")
+            return (True, f"{self.model} pronto no Radiance (pelo troca) em {time.perf_counter() - start:.1f} s")
+        # /health devolve 503 enquanto carrega os tensores na VRAM e 200 quando aceita pedidos.
         while time.perf_counter() - start < timeout:
             if self.proc.poll() is not None:
                 return (False, f"llama-server saiu com código {self.proc.returncode}. Fim do log:\n{self.log_tail()}")
@@ -202,9 +232,16 @@ class LlamaServer:
         # expõe no contador "GPU Process Memory", o mesmo que o Gerenciador de Tarefas mostra.
         # Medido em 05/11/2026 com o gemma4 e 32768 tokens: 8,26 GiB (pesos 6,86 + KV 0,97 + compute
         # 0,15 + driver). A tabela de embeddings (787 MiB) fica na RAM, mapeada do arquivo.
+        if self.via_troca:  # o processo é o Radiance que o troca ligou: o PID está no arquivo dele
+            try:
+                pid = int(TROCA_MODELS[self.model]["pid"].read_text(encoding="ascii").strip())
+            except (OSError, ValueError) as e:
+                return f"VRAM: não achei o PID do Radiance ({e})"
+        else:
+            pid = self.proc.pid
         try:
             import win32pdh
-            paths = win32pdh.ExpandCounterPath(rf"\GPU Process Memory(pid_{self.proc.pid}_*)\Dedicated Usage")
+            paths = win32pdh.ExpandCounterPath(rf"\GPU Process Memory(pid_{pid}_*)\Dedicated Usage")
             query = win32pdh.OpenQuery()
             counters = [win32pdh.AddCounter(query, p) for p in paths]
             win32pdh.CollectQueryData(query)
@@ -212,6 +249,9 @@ class LlamaServer:
             win32pdh.CloseQuery(query)
         except Exception as e:
             return f"VRAM: não consegui ler o contador do Windows ({e})"
+        if self.via_troca:
+            return (f"VRAM: o Radiance de {self.model} ocupa {used / 2**30:.1f} GiB dedicados; o agente usa "
+                    f"{NUM_CTX} tokens de contexto")
         return f"VRAM: {self.model} ocupa {used / 2**30:.1f} GiB, contexto de {NUM_CTX} tokens"
 
 
@@ -219,28 +259,29 @@ def send_chat(messages: list, tools: list | None = None, timeout: tuple[float, f
     # timeout = (conectar, ler). Devolve {"message", "prompt_tokens", "output_tokens"}.
     # prompt_tokens é o prompt inteiro (system + schema + histórico), mesmo quando o prefixo veio do
     # cache do slot: serve de medidor da janela.
-    payload = {
-        "messages": messages,
-        "stream": False,
-        # O template do gemma4 só abre o canal de pensamento com enable_thinking. O servidor separa o
-        # pensamento em message.reasoning_content, e o template o reenvia nas chamadas da rodada atual.
-        "chat_template_kwargs": {"enable_thinking": True},
-    }
+    # O servidor separa o pensamento em message.reasoning_content, e o template o reenvia nas chamadas da rodada
+    # atual. Os kwargs do template dependem do modelo (_active): enable_thinking no gemma4, reasoning_effort no Inkling.
+    name, url = _active["name"], _active["url"]
+    payload = {"messages": messages, "stream": False}
+    if _active["model"]:
+        payload["model"] = _active["model"]
+    if _active["kwargs"]:
+        payload["chat_template_kwargs"] = _active["kwargs"]
     if tools:
         payload["tools"] = tools
     try:
-        response = requests.post(f"{BASE_URL}/v1/chat/completions", json=payload, timeout=timeout)
+        response = requests.post(f"{url}/v1/chat/completions", json=payload, timeout=timeout)
     except requests.exceptions.Timeout:
-        return (False, f"llama-server não respondeu dentro do limite de {timeout[1]:.0f} s")
+        return (False, f"{name} não respondeu dentro do limite de {timeout[1]:.0f} s")
     except requests.exceptions.ConnectionError:
-        return (False, f"llama-server não está acessível em {BASE_URL}")
+        return (False, f"{name} não está acessível em {url}")
 
     try:
         data = response.json()
     except requests.exceptions.JSONDecodeError:
-        return (False, f"llama-server respondeu {response.status_code}: {response.text[:300]}")
+        return (False, f"{name} respondeu {response.status_code}: {response.text[:300]}")
     if response.status_code != 200:
-        return (False, f"llama-server respondeu {response.status_code}: {data.get('error', {}).get('message', data)}")
+        return (False, f"{name} respondeu {response.status_code}: {data.get('error', {}).get('message', data)}")
     # Campos nulos fora: o histórico volta inteiro ao servidor em toda chamada.
     message = {k: v for k, v in data["choices"][0]["message"].items() if v not in (None, "", [])}
     message.setdefault("content", "")
